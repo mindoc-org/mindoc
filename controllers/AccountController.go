@@ -1217,14 +1217,14 @@ func (c *AccountController) FindPassword() {
 
 	if c.Ctx.Input.IsPost() {
 
-		email := c.GetString("email")
+		inputEmail := c.GetString("email")
 		captcha := c.GetString("code")
 
-		if email == "" {
+		if inputEmail == "" {
 			c.JsonResult(6005, i18n.Tr(c.Lang, "message.email_empty"))
 		}
 		m := mail.NewMail()
-		if !utils.ValidEmail(email) || m.AddTo(email) != nil {
+		if !utils.ValidEmail(inputEmail) {
 			c.JsonResult(6004, i18n.Tr(c.Lang, "message.email_invalid_format"))
 			return
 		}
@@ -1246,7 +1246,7 @@ func (c *AccountController) FindPassword() {
 			}
 		}
 
-		member, err := models.NewMember().FindByFieldFirst("email", email)
+		member, err := models.NewMember().FindByFieldFirst("email", inputEmail)
 		if err != nil {
 			c.JsonResult(6006, i18n.Tr(c.Lang, "message.email_not_exist"))
 		}
@@ -1255,6 +1255,13 @@ func (c *AccountController) FindPassword() {
 		}
 		if member == nil || member.AuthMethod == conf.AuthMethodLDAP {
 			c.JsonResult(6011, i18n.Tr(c.Lang, "message.account_not_support_retrieval"))
+		}
+
+		// 数据库可能忽略大小写，收件人、限频和重置链接统一使用账号登记的邮箱。
+		email := member.Email
+		if !utils.ValidEmail(email) || m.AddTo(email) != nil {
+			c.JsonResult(6004, i18n.Tr(c.Lang, "message.email_invalid_format"))
+			return
 		}
 
 		count, err := models.NewMemberToken().FindSendCount(email, time.Now().Add(-1*time.Hour), time.Now())

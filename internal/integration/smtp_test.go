@@ -44,11 +44,11 @@ func TestSMTPPasswordReset(t *testing.T) {
 	db, err := sql.Open("sqlite3", filepath.Join(dir, "database/mindoc.db")+"?_busy_timeout=5000")
 	check(t, err)
 	defer db.Close()
-	_, err = db.Exec("UPDATE md_members SET email='reader@example.org' WHERE account='admin'")
+	_, err = db.Exec("UPDATE md_members SET email='reader+docs@example.org' WHERE account='admin'")
 	check(t, err)
 
 	client := http.Client{Timeout: 10 * time.Second}
-	res, err := client.PostForm(base+"/find_password", url.Values{"email": {"reader@example.org"}})
+	res, err := client.PostForm(base+"/find_password", url.Values{"email": {"reader+docs@example.org"}})
 	check(t, err)
 	defer res.Body.Close()
 	var result struct{ ErrCode *int }
@@ -74,7 +74,7 @@ func TestSMTPPasswordReset(t *testing.T) {
 	}
 	expect("EHLO ", "250 test")
 	expect("MAIL FROM:<sender@example.org>", "250 ok")
-	expect("RCPT TO:<reader@example.org>", "250 ok")
+	expect("RCPT TO:<reader+docs@example.org>", "250 ok")
 	expect("DATA", "354 ready")
 	raw, err := wire.ReadDotBytes()
 	check(t, err)
@@ -86,6 +86,16 @@ func TestSMTPPasswordReset(t *testing.T) {
 	check(t, err)
 	if len(from) != 1 || from[0].Name != "文档站" || from[0].Address != "sender@example.org" {
 		t.Fatal("unexpected sender")
+	}
+	to, err := msg.Header.AddressList("To")
+	check(t, err)
+	if len(to) != 1 || to[0].Address != "reader+docs@example.org" {
+		t.Fatal("unexpected password reset recipient")
+	}
+	var tokenEmail string
+	check(t, db.QueryRow("SELECT email FROM md_member_token WHERE member_id=1 ORDER BY token_id DESC LIMIT 1").Scan(&tokenEmail))
+	if tokenEmail != to[0].Address {
+		t.Fatal("reset token and message recipient differ")
 	}
 	body, err := io.ReadAll(msg.Body)
 	check(t, err)
