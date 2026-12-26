@@ -47,19 +47,23 @@ jobs:
         include:
           - target: linux_amd64
             cc: gcc
-            package: gcc
+            cxx: g++
+            package: g++
             arch: amd64
           - target: linux_musl_amd64
-            cc: musl-gcc
-            package: musl-tools
+            cc: gcc
+            cxx: g++
+            package: g++
             arch: amd64
           - target: windows_amd64
             cc: x86_64-w64-mingw32-gcc
-            package: gcc-mingw-w64-x86-64
+            cxx: x86_64-w64-mingw32-g++
+            package: g++-mingw-w64-x86-64
             arch: amd64
           - target: windows_386
             cc: i686-w64-mingw32-gcc
-            package: gcc-mingw-w64-i686
+            cxx: i686-w64-mingw32-g++
+            package: g++-mingw-w64-i686
             arch: '386'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,7 +72,8 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
-      - name: Install C compiler
+      - name: Install Windows C and C++ cross compilers
+        if: startsWith(matrix.target, 'windows_')
         env:
           PACKAGE: ${{ matrix.package }}
         run: |
@@ -80,6 +85,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           TARGET: ${{ matrix.target }}
           CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
           CGO_ENABLED: '1'
           GOARCH: ${{ matrix.arch }}
         run: |
@@ -94,7 +100,16 @@ jobs:
           elif [[ "$TARGET" == linux_musl_amd64 ]]; then
             flags+=" -linkmode=external -extldflags=-static"
           fi
-          go build -mod=readonly -tags mindoc_release -ldflags "$flags" -o "$binary" .
+          if [[ "$TARGET" == linux_musl_amd64 ]]; then
+            # gojieba links C++ as well as C. Keep both toolchains on musl.
+            docker run --rm -v "$PWD:/src" -w /src -e CGO_ENABLED \
+              -e "FLAGS=$flags" -e "BINARY=$binary" \
+              golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa \
+              sh -ec 'apk add --no-cache build-base && go build -mod=readonly -tags mindoc_release -ldflags "$FLAGS" -o "$BINARY" .'
+            file "$binary" | grep -F 'statically linked'
+          else
+            go build -mod=readonly -tags mindoc_release -ldflags "$flags" -o "$binary" .
+          fi
           go version -m "$binary" | grep -F "$conf.VERSION=$VERSION"
           mkdir dist
           if [[ "$GOOS" == windows ]]; then
