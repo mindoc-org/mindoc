@@ -19,7 +19,7 @@
     <script type="text/javascript" src="{{cdnjs "/static/mergely/editor/lib/farbtastic/farbtastic.js"}}"></script>
     <script type="text/javascript" src="{{cdnjs "/static/mergely/lib/codemirror.min.js"}}"></script>
     <script type="text/javascript" src="{{cdnjs "/static/mergely/lib/mergely.min.js"}}"></script>
-    <script type="text/javascript" src="{{cdnjs "/static/mergely/editor/editor.js"}}"></script>
+    <script type="text/javascript" src="{{cdnjs "/static/mergely/editor/editor.js" "version"}}"></script>
     <script type="text/javascript" src="{{cdnjs "/static/mergely/lib/searchcursor.js"}}"></script>
     <script type="text/javascript">
         var key = '';

@@ -1012,9 +1012,19 @@ func (book *Book) ImportWordBook(docxPath string, lang string) (err error) {
 	}
 	docxPath = strings.Replace(docxPath, "\\", "/", -1)
 
+	markdown, discard, err := utils.PrepareDocx(docxPath, false)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			discard()
+		}
+	}()
 	o := orm.NewOrm()
-
-	o.Insert(book)
+	if _, err := o.Insert(book); err != nil {
+		return err
+	}
 	relationship := NewRelationship()
 	relationship.BookId = book.BookId
 	relationship.RoleId = 0
@@ -1036,15 +1046,7 @@ func (book *Book) ImportWordBook(docxPath string, lang string) (err error) {
 
 	doc.Identify = docIdentify
 
-	if doc.Markdown, err = utils.Docx2md(docxPath, false); err != nil {
-		logs.Error("导入doc项目转换异常 => ", err)
-		return err
-	}
-
-	// fmt.Println("===doc.Markdown===")
-	// fmt.Println(doc.Markdown)
-	// fmt.Println("==================")
-
+	doc.Markdown = markdown
 	doc.Content = string(blackfriday.Run([]byte(doc.Markdown)))
 
 	// fmt.Println("===doc.Content===")
@@ -1063,12 +1065,8 @@ func (book *Book) ImportWordBook(docxPath string, lang string) (err error) {
 
 	doc.DocumentName = strings.TrimSpace(docName)
 
-	if err := doc.InsertOrUpdate("document_name", "book_id", "markdown", "content"); err != nil {
-		logs.Error(doc.DocumentId, err)
-	}
-	if err != nil {
-		logs.Error("导入项目异常 => ", err)
-		book.Description = "【项目导入存在错误：" + err.Error() + "】"
+	if err = doc.InsertOrUpdate("document_name", "book_id", "markdown", "content"); err != nil {
+		return err
 	}
 	logs.Info("项目导入完毕 => ", book.BookName)
 	book.ReleaseContent(book.BookId, lang)

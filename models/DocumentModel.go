@@ -394,8 +394,15 @@ func (item *Document) Processor() *Document {
 	return item
 }
 
+// PendingPreview marks Markdown saved before the editor could render safe HTML.
+// Keep the marker through history and bulk publication until a rendered save replaces it.
+const PendingPreview = "<!--mindoc:preview-pending-->"
+
 // 过滤时添加的容器可能超出解析深度限制，发布前还需确认阅读页能解析结果。
 func parsePublication(input string) (string, *goquery.Document, error) {
+	if input == PendingPreview {
+		return "", nil, fmt.Errorf("editor preview unavailable")
+	}
 	filtered, err := utils.FilterHTML(input)
 	if err != nil {
 		return "", nil, err
@@ -429,7 +436,7 @@ func (item *Document) processRelease(input string) (string, error) {
 				if strings.HasPrefix(attach.HttpPath, "/") {
 					attach.HttpPath = strings.TrimSuffix(conf.BaseUrl, "/") + attach.HttpPath
 				}
-				li := fmt.Sprintf("<li><a href=\"%s\" target=\"_blank\" title=\"%s\">%s</a></li>", attach.HttpPath, attach.FileName, attach.FileName)
+				li := fmt.Sprintf("<li><a href=\"%s\" target=\"_blank\" title=\"%s\">%s</a></li>", html.EscapeString(attach.HttpPath), html.EscapeString(attach.FileName), html.EscapeString(attach.FileName))
 
 				content.WriteString(li)
 			}
@@ -453,9 +460,9 @@ func (item *Document) processRelease(input string) (string, error) {
 		release += i18n.Tr(item.Lang, "doc.ft_author")
 		if err == nil && docCreator != nil {
 			if docCreator.RealName != "" {
-				release += docCreator.RealName
+				release += html.EscapeString(docCreator.RealName)
 			} else {
-				release += docCreator.Account
+				release += html.EscapeString(docCreator.Account)
 			}
 		}
 		release += " &nbsp;" + i18n.Tr(item.Lang, "doc.ft_create_time") + item.CreateTime.Local().Format("2006-01-02 15:04") + "<br>"
@@ -464,9 +471,9 @@ func (item *Document) processRelease(input string) (string, error) {
 			docModify, err := NewMember().Find(item.ModifyAt, "real_name", "account")
 			if err == nil {
 				if docModify.RealName != "" {
-					release += i18n.Tr(item.Lang, "doc.ft_last_editor") + docModify.RealName
+					release += i18n.Tr(item.Lang, "doc.ft_last_editor") + html.EscapeString(docModify.RealName)
 				} else {
-					release += i18n.Tr(item.Lang, "doc.ft_last_editor") + docModify.Account
+					release += i18n.Tr(item.Lang, "doc.ft_last_editor") + html.EscapeString(docModify.Account)
 				}
 			}
 		}
@@ -499,24 +506,10 @@ func (item *Document) processRelease(input string) (string, error) {
 		}
 		selection.RemoveAttr("onerror").RemoveAttr("onload")
 	})
-	//过滤A标签的非法连接
-	docQuery.Find("a").Each(func(i int, selection *goquery.Selection) {
-		if val, exists := selection.Attr("href"); exists {
-			if val == "" {
-				selection.SetAttr("href", "#")
-				return
-			}
-			val = strings.Replace(strings.ToLower(val), " ", "", -1)
-			//移除危险脚本链接
-			if strings.HasPrefix(val, "data:text/html") ||
-				strings.HasPrefix(val, "vbscript:") ||
-				strings.HasPrefix(val, "&#106;avascript:") ||
-				strings.HasPrefix(val, "javascript:") {
-				selection.SetAttr("href", "#")
-			}
-		}
-		//移除所有 onerror 属性
-		selection.RemoveAttr("onerror").RemoveAttr("onload").RemoveAttr("onclick")
+	// Recheck links inserted after the initial publication filter.
+	docQuery.Find("a[href]").Each(func(_ int, selection *goquery.Selection) {
+		href, _ := selection.Attr("href")
+		selection.SetAttr("href", utils.ArticleLink(href))
 	})
 
 	docQuery.Find("script").Remove()

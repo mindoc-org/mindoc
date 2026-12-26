@@ -1,6 +1,6 @@
 $(document).ready(function() {
 	function getParameters() {
-		var parameters = {};
+		var parameters = Object.create(null);
 		window.location.search.substr(1).split('&').forEach(function(pair) {
 			if (pair === '') return;
 			var parts = pair.split('=');
@@ -14,7 +14,7 @@ $(document).ready(function() {
 		});
 		return {
 			get: function(name, defaultValue) {
-				if (parameters.hasOwnProperty(name)) return parameters[name];
+				if (Object.prototype.hasOwnProperty.call(parameters, name)) return parameters[name];
 				return defaultValue;
 			}
 		};
@@ -608,8 +608,7 @@ $(document).ready(function() {
 					var abg = $('#a-bg').val();
 					var dbg = $('#d-bg').val();
 					var cbg = $('#c-bg').val();
-					var textCss = makeColorCss(cborder, cbg, aborder, abg, dborder, dbg);
-					applyColorCss(textCss, cborder, cbg, aborder, abg, dborder, dbg, true);
+					applyColorCss(cborder, cbg, aborder, abg, dborder, dbg, true);
 				},
 				Reset: function() {
 				},
@@ -647,10 +646,25 @@ $(document).ready(function() {
 			ag = '#' + parameters.get('ag',color_defaults.ag),
 			db = '#' + parameters.get('db',color_defaults.db),
 			dg = '#' + parameters.get('dg',color_defaults.dg);
-		applyColorCss(makeColorCss(cb, cg, ab, ag, db, dg), cb, cg, ab, ag, db, dg, saveState);
+		applyColorCss(cb, cg, ab, ag, db, dg, saveState);
 	}
-	function applyColorCss(cssText, changeBorder, changeBackground, addedBorder, addedBackground, deletedBorder, deletedBackground, saveState) {
-		$('<style type="text/css">' + cssText + '</style>').appendTo('head');
+	function applyColorCss(changeBorder, changeBackground, addedBorder, addedBackground, deletedBorder, deletedBackground, saveState) {
+		function color(value, key) {
+			return /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(value) ? value : '#' + color_defaults[key];
+		}
+		changeBorder = color(changeBorder, 'cb');
+		changeBackground = color(changeBackground, 'cg');
+		addedBorder = color(addedBorder, 'ab');
+		addedBackground = color(addedBackground, 'ag');
+		deletedBorder = color(deletedBorder, 'db');
+		deletedBackground = color(deletedBackground, 'dg');
+		var style = document.getElementById('mergely-colors');
+		if (!style) {
+			style = document.createElement('style');
+			style.id = 'mergely-colors';
+			document.head.appendChild(style);
+		}
+		style.textContent = makeColorCss(changeBorder, changeBackground, addedBorder, addedBackground, deletedBorder, deletedBackground);
 		ed.mergely('options', {
 			fgcolor:{a:addedBorder,c:changeBorder,d:deletedBorder}
 		});

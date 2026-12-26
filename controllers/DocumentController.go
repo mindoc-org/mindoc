@@ -919,6 +919,7 @@ func (c *DocumentController) Content() {
 
 	bookId := 0
 	autoRelease := false
+	var editor string
 
 	// 如果是超级管理员，则忽略权限
 	if c.Member.IsAdministrator() {
@@ -930,6 +931,7 @@ func (c *DocumentController) Content() {
 
 		bookId = book.BookId
 		autoRelease = book.AutoRelease == 1
+		editor = book.Editor
 	} else {
 		bookResult, err := models.NewBookResult().FindByIdentify(identify, c.Member.MemberId)
 
@@ -940,10 +942,32 @@ func (c *DocumentController) Content() {
 
 		bookId = bookResult.BookId
 		autoRelease = bookResult.AutoRelease
+		editor = bookResult.Editor
 	}
 
 	if docId <= 0 {
 		c.JsonResult(6001, i18n.Tr(c.Lang, "message.param_error"))
+	}
+
+	doc, err := models.NewDocument().Find(docId)
+	if err != nil || doc == nil {
+		if c.Ctx.Input.IsPost() {
+			c.JsonResult(6003, i18n.Tr(c.Lang, "message.read_file_error"))
+			return
+		}
+		c.JsonResult(6003, i18n.Tr(c.Lang, "message.doc_not_exist"))
+		return
+	}
+	if doc.BookId != bookId {
+		c.JsonResult(6004, i18n.Tr(c.Lang, "message.dock_not_belong_project"))
+		return
+	}
+	// Check both the open tab and the project setting for older clients.
+	// HTML editors cannot render a pending Markdown draft, even on a forced save.
+	richText := editor == EditorHtml || editor == EditorNewHtml || editor == EditorFroala || c.GetString("rich_text") == "1"
+	if doc.Content == models.PendingPreview && richText {
+		c.JsonResult(6013, i18n.Tr(c.Lang, "message.preview_pending_markdown"))
+		return
 	}
 
 	if c.Ctx.Input.IsPost() {
@@ -952,16 +976,6 @@ func (c *DocumentController) Content() {
 		markdownTheme := c.GetString("markdown_theme", "theme__light")
 		version, _ := c.GetInt64("version", 0)
 		isCover := c.GetString("cover")
-
-		doc, err := models.NewDocument().Find(docId)
-		if err != nil || doc == nil {
-			c.JsonResult(6003, i18n.Tr(c.Lang, "message.read_file_error"))
-			return
-		}
-
-		if doc.BookId != bookId {
-			c.JsonResult(6004, i18n.Tr(c.Lang, "message.dock_not_belong_project"))
-		}
 
 		if doc.Version != version && !strings.EqualFold(isCover, "yes") {
 			logs.Info("%d|", version, doc.Version)
@@ -980,7 +994,7 @@ func (c *DocumentController) Content() {
 		history.Action = "modify"
 		history.ActionName = i18n.Tr(c.Lang, "doc.modify_doc")
 
-		if markdown == "" && content != "" {
+		if markdown == "" && content != "" && content != models.PendingPreview {
 			doc.Markdown = content
 		} else {
 			doc.Markdown = markdown
@@ -1006,6 +1020,10 @@ func (c *DocumentController) Content() {
 			}()
 		}
 
+		if content == models.PendingPreview {
+			c.JsonResult(6012, i18n.Tr(c.Lang, "message.draft_not_published"), doc)
+			return
+		}
 		//如果启用了自动发布
 		if autoRelease {
 			go func(doc models.Document, lang string) {
@@ -1019,17 +1037,6 @@ func (c *DocumentController) Content() {
 		}
 
 		c.JsonResult(0, "ok", doc)
-	}
-
-	doc, err := models.NewDocument().Find(docId)
-	if err != nil {
-		c.JsonResult(6003, i18n.Tr(c.Lang, "message.doc_not_exist"))
-		return
-	}
-
-	if doc.BookId != bookId {
-		c.JsonResult(6004, i18n.Tr(c.Lang, "message.dock_not_belong_project"))
-		return
 	}
 	attach, err := models.NewAttachment().FindListByDocumentId(doc.DocumentId)
 	if err == nil {

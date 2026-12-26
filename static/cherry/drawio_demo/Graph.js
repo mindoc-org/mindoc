@@ -1857,9 +1857,13 @@ Graph.createTabNode = function(spaces)
 	return tabNode;
 };
 
+// Set the rule here so older, customized Init.js files need no new globals.
+Graph.allowedLinkPattern = /^(?:(?:https?|mailto|tel|ftp):|data:page\/id,|[^:/?#]*(?:[/?#]|$))/i;
+window.DOM_PURIFY_CONFIG.ALLOWED_URI_REGEXP = Graph.allowedLinkPattern;
+
 /**
  * Sanitizes the given HTML markup, allowing target attributes and
- * data: protocol links to pages and custom actions.
+ * internal page links.
  */
 Graph.sanitizeHtml = function(value, editing)
 {
@@ -1871,7 +1875,8 @@ Graph.sanitizeHtml = function(value, editing)
  */
  Graph.sanitizeLink = function(href)
  {
-	 if (href == null)
+	 if (typeof href !== 'string' || /[\x00-\x1f\x7f]/.test(href) ||
+		 !Graph.allowedLinkPattern.test(href.trim()))
 	 {
 		 return null;
 	 }
@@ -5011,13 +5016,7 @@ Graph.prototype.getLinkForCell = function(cell)
 	{
 		var link = cell.value.getAttribute('link');
 		
-		// Removes links with leading javascript: protocol
-		// TODO: Check more possible attack vectors
-		if (link != null && link.toLowerCase().substring(0, 11) === 'javascript:')
-		{
-			link = link.substring(11);
-		}
-		
+		link = Graph.sanitizeLink(link);
 		return link;
 	}
 	

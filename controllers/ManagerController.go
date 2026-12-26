@@ -97,7 +97,7 @@ func (c *ManagerController) CreateMember() {
 	if password1 != password2 {
 		c.JsonResult(6003, i18n.Tr(c.Lang, "message.wrong_confirm_pwd"))
 	}
-	if ok, err := regexp.MatchString(conf.RegexpEmail, email); !ok || err != nil || email == "" {
+	if !utils.ValidEmail(email) {
 		c.JsonResult(6004, i18n.Tr(c.Lang, "message.email_invalid_format"))
 	}
 	if role != 0 && role != 1 && role != 2 {
@@ -221,6 +221,9 @@ func (c *ManagerController) EditMember() {
 		email := c.GetString("email")
 		phone := c.GetString("phone")
 		description := c.GetString("description")
+		if !utils.ValidEmail(email) {
+			c.JsonResult(6004, i18n.Tr(c.Lang, "message.email_invalid_format"))
+		}
 		member.Email = email
 		member.Phone = phone
 		member.Description = description

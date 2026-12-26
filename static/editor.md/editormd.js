@@ -375,6 +375,8 @@
     editormd.$katex       = null;
     editormd.$marked      = null;
     editormd.$filterXSS   = null;
+    // Persist a non-publishable marker alongside the Markdown draft, never the temporary preview.
+    editormd.pendingPreview = "<!--mindoc:preview-pending-->";
     editormd.$CodeMirror  = null;
     editormd.$prettyPrint = null;
 
@@ -597,9 +599,16 @@
                 }
             };
 
-            editormd.loadScript(loadPath + "xss", function () {
-                editormd.$filterXSS = filterXSS
-            });
+            if (!editormd.$filterXSS) {
+                editormd.loadScript(loadPath + "xss", function () {
+                    if (typeof window.filterXSS === "function") {
+                        editormd.$filterXSS = window.filterXSS;
+                        if (_this.cm && _this.previewPending) {
+                            _this.save(true);
+                        }
+                    }
+                });
+            }
 
             editormd.loadCSS(loadPath + "codemirror/codemirror.min");
 
@@ -1679,11 +1688,6 @@
 
         katexRender : function() {
 
-            if (timer === null)
-            {
-                return this;
-            }
-
             this.previewContainer.find("." + editormd.classNames.tex).each(function(){
                 var tex  = $(this);
                 editormd.$katex.render(tex.text(), tex[0],{
@@ -2205,7 +2209,7 @@
          * @returns {editormd}     返回editormd的实例对象
          */
 
-        save : function() {
+        save : function(refreshPreview) {
             // console.log("saving")
             var _this            = this;
             var state            = this.state;
@@ -2214,7 +2218,7 @@
             var cmValue          = cm.getValue();
             var previewContainer = this.previewContainer;
 
-            if (timer === null && !(!settings.watch && state.preview))
+            if (!refreshPreview && timer === null && !(!settings.watch && state.preview))
             {
                 return this;
             }
@@ -2229,7 +2233,16 @@
             cm.save();
 
             if (settings.saveHTMLToTextarea || settings.watch || (!settings.watch && state.preview)){
-                // console.log("rendering")
+                this.previewPending = !editormd.$filterXSS;
+                if (this.previewPending) {
+                    // Keep Markdown editable while the sanitizer is loading or unavailable.
+                    var plain = $("<pre>").text(cmValue);
+                    previewContainer.empty().append(plain);
+                    if (settings.saveHTMLToTextarea) {
+                        this.htmlTextarea.text(editormd.pendingPreview);
+                    }
+                    return this;
+                }
                 var marked          = editormd.$marked;
                 var markdownToC     = this.markdownToC = [];
                 var rendererOptions = this.markedRendererOptions = {
@@ -2614,7 +2627,7 @@
                 flowchartTimer = null;
             }
 
-            return this.previewContainer.html();
+            return this.previewPending ? editormd.pendingPreview : this.previewContainer.html();
         },
 
         /**
@@ -4422,7 +4435,7 @@
 
         return html;
     };
-    editormd.$filterXSS   = editormd.filterHTMLTags;
+    editormd.$filterXSS = typeof window.filterXSS === "function" ? window.filterXSS : null;
 
     /**
      * 将Markdown文档解析为HTML用于前台显示
@@ -4504,6 +4517,10 @@
 
 		markdownDoc = new String(markdownDoc);
 
+        if (!editormd.$filterXSS) {
+            div.empty().append($("<pre>").text(String(markdownDoc)));
+            return div;
+        }
         var markdownParsed = marked.parse(markdownDoc, markedOptions);
 
         markdownParsed = editormd.$filterXSS(markdownParsed);

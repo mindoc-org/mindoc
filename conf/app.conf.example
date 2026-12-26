@@ -96,12 +96,15 @@ mail_number="${MINDOC_MAIL_NUMBER||5}"
 #smtp服务用户名
 smtp_user_name="${MINDOC_SMTP_USER_NAME||admin@iminho.me}"
 #smtp服务器地址
-smtp_host="${MINDOC_SMTP_HOST||smtp.163.com}""
+smtp_host="${MINDOC_SMTP_HOST||smtp.163.com}"
 #smtp密码
 smtp_password="${MINDOC_SMTP_PASSWORD}"
 #端口号
-smtp_port="${MINDOC_SMTP_PORT||25}""
-#发送邮件的显示名称
+smtp_port="${MINDOC_SMTP_PORT||25}"
+#可选的企业 CA 证书文件（PEM），追加到系统信任库，仅用于 SMTP SSL 或 STARTTLS
+#例如 ./conf/smtp-ca.pem，Docker 中请填写容器内的路径
+smtp_ca_file="${MINDOC_SMTP_CA_FILE}"
+#发件邮箱、显示名称 <邮箱>，或仅显示名称（此时使用 smtp_user_name 作为邮箱）
 form_user_name="${MINDOC_FORM_USERNAME||admin@iminho.me}"
 #邮件有效期30分钟
 mail_expired="${MINDOC_EXPIRED||30}"

@@ -28,31 +28,79 @@
     } catch (error) {
       console.log(error);
     }
-    window.parent.postMessage({ eventName: 'ready', value: '' }, '*');
+    window.parent.postMessage({ eventName: 'ready', value: '' }, window.location.origin);
 
   }, function () {
     document.body.innerHTML = '<center style="margin-top:10%;">Error loading resource files. Please check browser console.</center>';
   });
 })();
 
+function parseDiagram(value) {
+  if (typeof value !== 'string' || value.length > window.MAX_REQUEST_SIZE ||
+      /<!DOCTYPE|<!ENTITY/i.test(value)) {
+    return null;
+  }
+  var doc = new DOMParser().parseFromString(value, 'application/xml');
+  var model = doc.documentElement;
+  if (model.nodeName !== 'mxGraphModel' || !model.firstElementChild ||
+      model.firstElementChild.nodeName !== 'root' || doc.getElementsByTagName('parsererror').length) {
+    return null;
+  }
+  var root = model.firstElementChild;
+  if (root.childElementCount < 2 || root.getElementsByTagName('mxCell').length < 2) return null;
+  var count = 0;
+  function check(node, depth) {
+    if (++count > 50000 || depth > 128) return false;
+    for (var child = node.firstElementChild; child; child = child.nextElementSibling) {
+      if (!check(child, depth + 1)) return false;
+    }
+    return true;
+  }
+  return check(model, 0) ? model : null;
+}
+
 function addPostMessageListener(graphEditor) {
+  var canExport = false;
   window.addEventListener('message', function (event) {
-    if (!event.data || !event.data.eventName) {
+    if (window.parent === window || event.source !== window.parent ||
+        event.origin !== window.location.origin || event.origin === 'null' ||
+        !event.data || !event.data.eventName) {
       return
     }
     switch (event.data.eventName) {
       case 'setData':
         var value = event.data.value;
-        var doc = mxUtils.parseXml(value);
+        canExport = false;
+        var model = value === '' ? null : parseDiagram(value);
+        if (value !== '' && !model) {
+          window.parent.postMessage({ eventName: 'setData:error' }, window.location.origin);
+          return;
+        }
         var documentName = 'cherry-drawio-' + new Date().getTime();
-        editorUIInstance.editor.setGraphXml(null);
-        graphEditor.graph.importGraphModel(doc.documentElement);
+        try {
+          graphEditor.setGraphXml(null);
+          if (model) {
+            var cells = graphEditor.graph.importGraphModel(model);
+            if (!cells.length && model.firstElementChild.childElementCount > 2) {
+              throw new Error('Incomplete diagram');
+            }
+          }
+        } catch (error) {
+          window.parent.postMessage({ eventName: 'setData:error' }, window.location.origin);
+          return;
+        }
+        canExport = true;
         graphEditor.setFilename(documentName);
-        window.parent.postMessage({ eventName: 'setData:success', value: '' }, '*');
+        window.parent.postMessage({ eventName: 'setData:success', value: '' }, window.location.origin);
         break;
       case 'getData':
+        if (!canExport) return;
         editorUIInstance.editor.graph.stopEditing();
         var xmlData = mxUtils.getXml(editorUIInstance.editor.getGraphXml());
+        if (!parseDiagram(xmlData)) {
+          window.parent.postMessage({ eventName: 'getData:error' }, window.location.origin);
+          return;
+        }
         editorUIInstance.exportImage(2, "#ffffff", true, null, true, 50, null, "png", function (base64, filename) {
           window.parent.postMessage({
             mceAction: 'getData:success',
@@ -61,11 +109,11 @@ function addPostMessageListener(graphEditor) {
               xmlData: xmlData,
               base64: base64,
             }
-          }, '*');
+          }, window.location.origin);
         })
         break;
       case 'ready?':
-        window.parent.postMessage({ eventName: 'ready', value: '' }, '*');
+        window.parent.postMessage({ eventName: 'ready', value: '' }, window.location.origin);
         break;
       default:
         break;

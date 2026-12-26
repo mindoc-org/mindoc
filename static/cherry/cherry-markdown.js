@@ -54888,13 +54888,14 @@
 	    this.dom.style.display = 'none';
 	  },
 	  postMessage: function postMessage(messageName) {
-	    var _this$iframeDom, _this$iframeDom$conte;
-
 	    var value = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : '';
-	    (_this$iframeDom = this.iframeDom) === null || _this$iframeDom === void 0 ? void 0 : (_this$iframeDom$conte = _this$iframeDom.contentWindow) === null || _this$iframeDom$conte === void 0 ? void 0 : _this$iframeDom$conte.postMessage({
+	    if (!this.iframeDom || !this.iframeDom.contentWindow) return;
+	    var origin = new URL(this.iframeDom.src, window.location.href).origin;
+	    if (origin === 'null') return;
+	    this.iframeDom.contentWindow.postMessage({
 	      eventName: messageName,
 	      value: value
-	    }, '*');
+	    }, origin);
 	  },
 	  draw: function draw(params, onReady, onSubmit) {
 	    var _this = this;
@@ -54905,9 +54906,7 @@
 	    this.onReady = onReady;
 
 	    if (this.dom) {
-	      var test = new RegExp("".concat(iframeSrc, "$"), 'i');
-
-	      if (!test.test(this.iframeDom.src)) {
+	      if (new URL(iframeSrc, document.baseURI).href !== this.iframeDom.src) {
 	        this.iframeDom.src = iframeSrc;
 	      }
 
@@ -54918,18 +54917,25 @@
 
 	    window.addEventListener('message', function (event) {
 	      // @ts-ignore
-	      if (!event.data || !event.data.eventName) {
+	      if (!_this.iframeDom || event.source !== _this.iframeDom.contentWindow ||
+	          event.origin === 'null' || event.origin !== new URL(_this.iframeDom.src).origin ||
+	          !event.data || !event.data.eventName) {
 	        return;
-	      } // @ts-ignore
-
-
+	      }
 	      switch (event.data.eventName) {
 	        case 'getData:success':
 	          // @ts-ignore
 	          _this.onSubmit(event.data.value);
 
 	          _this.close();
-
+	          break;
+	        case 'setData:error':
+	          _this.close();
+	          window.alert('无法打开此图形，请检查格式或大小。');
+	          break;
+	        case 'getData:error':
+	          window.alert('图形过大或格式无效，请调整后重试。');
+	          break;
 	        case 'ready':
 	          _this.onReady();
 

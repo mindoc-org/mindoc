@@ -4,21 +4,25 @@ import (
 	"bytes"
 	"crypto/md5"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/ioutil"
-	"log"
+	"net"
 	"net/mail"
+	"net/netip"
 	"net/smtp"
+	"net/textproto"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
-
-	"github.com/beego/beego/v2/core/logs"
+	"time"
+	"unicode"
 )
 
 var (
@@ -55,7 +59,7 @@ type SMTPClient struct {
 	smtpAuth smtp.Auth
 	host     string
 	port     string
-	user     string
+	caFile   string
 	secure   string
 }
 
@@ -67,13 +71,25 @@ type SMTPConfig struct {
 	Port     int
 	Secure   string
 	Identity string
+	CAFile   string
+}
+
+// Older SMTP settings include brackets for IPv6. Only the dial address needs them.
+func (s *SMTPConfig) hostname() string {
+	if strings.HasPrefix(s.Host, "[") && strings.HasSuffix(s.Host, "]") {
+		host := s.Host[1 : len(s.Host)-1]
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() {
+			return host
+		}
+	}
+	return s.Host
 }
 
 func (s *SMTPConfig) Address() string {
 	if s.Port == 0 {
 		s.Port = 25
 	}
-	return s.Host + `:` + strconv.Itoa(s.Port)
+	return net.JoinHostPort(s.hostname(), strconv.Itoa(s.Port))
 }
 
 func (s *SMTPConfig) Auth() smtp.Auth {
@@ -81,14 +97,16 @@ func (s *SMTPConfig) Auth() smtp.Auth {
 	s.Secure = strings.ToUpper(s.Secure)
 	switch s.Secure {
 	case "NONE":
-		auth = unencryptedAuth{smtp.PlainAuth(s.Identity, s.Username, s.Password, s.Host)}
+		if s.Username == "" && s.Password == "" {
+			return nil
+		}
+		auth = unencryptedAuth{smtp.PlainAuth(s.Identity, s.Username, s.Password, s.hostname())}
 	case "LOGIN":
 		auth = LoginAuth(s.Username, s.Password)
 	case "SSL":
 		fallthrough
 	default:
-		//auth = smtp.PlainAuth(s.Identity, s.Username, s.Password, s.Host)
-		auth = unencryptedAuth{smtp.PlainAuth(s.Identity, s.Username, s.Password, s.Host)}
+		auth = unencryptedAuth{smtp.PlainAuth(s.Identity, s.Username, s.Password, s.hostname())}
 	}
 	return auth
 }
@@ -96,9 +114,9 @@ func (s *SMTPConfig) Auth() smtp.Auth {
 func NewSMTPClient(conf *SMTPConfig) SMTPClient {
 	return SMTPClient{
 		smtpAuth: conf.Auth(),
-		host:     conf.Host,
+		host:     conf.hostname(),
 		port:     strconv.Itoa(conf.Port),
-		user:     conf.Username,
+		caFile:   conf.CAFile,
 		secure:   conf.Secure,
 	}
 }
@@ -110,7 +128,10 @@ func (c *SMTPClient) NewMail() Mail {
 
 // Send - It can be used for generic SMTP stuff
 func (c *SMTPClient) Send(m Mail) error {
-	length := 0
+	from, to, err := m.addressHeaders()
+	if err != nil {
+		return err
+	}
 	if len(m.Charset) == 0 {
 		m.Charset = "utf-8"
 	}
@@ -122,34 +143,11 @@ func (c *SMTPClient) Send(m Mail) error {
 		message.WriteString(fmt.Sprintf("Return-Receipt-To: %s\r\n", m.RetReceipt))
 		message.WriteString(fmt.Sprintf("Disposition-Notification-To: %s\r\n", m.RetReceipt))
 	}
-	message.WriteString(fmt.Sprintf("From: %s <%s>\r\n", m.FromName, m.From))
+	fmt.Fprintf(&message, "From: %s\r\n", from)
 	if len(m.ReplyTo) > 0 {
 		message.WriteString(fmt.Sprintf("Return-Path: %s\r\n", m.ReplyTo))
 	}
-	length = len(m.To)
-	if length > 0 {
-		nameLength := len(m.ToName)
-		if nameLength > 0 {
-			message.WriteString(fmt.Sprintf("To: %s <%s>", m.ToName[0], m.To[0]))
-		} else {
-			message.WriteString(fmt.Sprintf("To: <%s>", m.To[0]))
-		}
-		for i := 1; i < length; i++ {
-			if nameLength > i {
-				message.WriteString(fmt.Sprintf(", %s <%s>", m.ToName[i], m.To[i]))
-			} else {
-				message.WriteString(fmt.Sprintf(", <%s>", m.To[i]))
-			}
-		}
-	}
-	length = len(m.Bcc)
-	if length > 0 {
-		message.WriteString(fmt.Sprintf("Bcc: <%s>", m.Bcc[0]))
-		for i := 1; i < length; i++ {
-			message.WriteString(fmt.Sprintf(", <%s>", m.Bcc[i]))
-		}
-	}
-	message.WriteString("\r\n")
+	fmt.Fprintf(&message, "To: %s\r\n", to)
 	message.WriteString(fmt.Sprintf("Subject: %s\r\n", m.Subject))
 	message.WriteString("MIME-Version: 1.0\r\n")
 	if m.Files != nil {
@@ -163,6 +161,9 @@ func (c *SMTPClient) Send(m Mail) error {
 			surl := v[2]
 			if v2 := schemeRegxp.FindStringIndex(surl); v2 == nil {
 				filename := path.Base(surl)
+				if !validHeader(filename) {
+					return errInvalidHeader
+				}
 				directory := path.Dir(surl)
 				if directory == "." {
 					directory = ""
@@ -204,101 +205,200 @@ func (c *SMTPClient) Send(m Mail) error {
 		}
 		message.WriteString(fmt.Sprintf("--%s--", boundary))
 	}
-	if c.secure == "SSL" || c.secure == "TLS" {
-		return c.SendTLS(m, message)
-	}
-	return smtp.SendMail(c.host+":"+c.port, c.smtpAuth, m.From, m.To, message.Bytes())
+	return c.deliver(m, message, c.secure == "SSL" || c.secure == "TLS")
 }
 
-//SendTLS 通过TLS发送
+func (m Mail) recipients() []string {
+	return append(m.To[:len(m.To):len(m.To)], m.Bcc...)
+}
+
+// SendTLS 通过 TLS 发送已构造的邮件。
 func (c *SMTPClient) SendTLS(m Mail, message bytes.Buffer) error {
-
-	var ct *smtp.Client
-	var err error
-	// TLS config
-	tlsconfig := &tls.Config{
-		InsecureSkipVerify: true,
-		ServerName:         c.host,
-	}
-
-	// Here is the key, you need to call tls.Dial instead of smtp.Dial
-	// for smtp servers running on 465 that require an ssl connection
-	// from the very beginning (no starttls)
-	conn, err := tls.Dial("tcp", c.host+":"+c.port, tlsconfig)
-	if err != nil {
-		log.Println(err, c.host)
+	if _, _, err := m.addressHeaders(); err != nil {
 		return err
 	}
+	return c.deliver(m, message, true)
+}
 
-	ct, err = smtp.NewClient(conn, c.host)
+var (
+	errCAFile   = errors.New("SMTP CA certificate file is unreadable or invalid")
+	errStartTLS = errors.New("SMTP server does not offer required STARTTLS")
+	errAuth     = errors.New("SMTP server does not offer AUTH")
+)
+
+func (c *SMTPClient) tlsConfig() (*tls.Config, error) {
+	cfg := &tls.Config{ServerName: c.host, MinVersion: tls.VersionTLS12}
+	if c.caFile == "" {
+		return cfg, nil
+	}
+	pem, err := os.ReadFile(c.caFile)
 	if err != nil {
-		log.Println(err)
+		return nil, errCAFile
+	}
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, fmt.Errorf("system CA certificates: %w", err)
+	}
+	if !roots.AppendCertsFromPEM(pem) {
+		return nil, errCAFile
+	}
+	cfg.RootCAs = roots
+	return cfg, nil
+}
+
+func (c *SMTPClient) deliver(m Mail, message bytes.Buffer, implicitTLS bool) error {
+	cfg, err := c.tlsConfig()
+	if err != nil {
 		return err
 	}
-
-	//if err := ct.StartTLS(tlsconfig);err != nil {
-	//	log.Println("StartTLS Error:",err,c.host,c.port)
-	//	return err
-	//}
-
-	//if err := ct.StartTLS(tlsconfig);err != nil {
-	//	fmt.Println(err)
-	//	return err
-	//}
-
-	fmt.Println(c.smtpAuth)
-	if ok, s := ct.Extension("AUTH"); ok {
-		logs.Info(s)
-		// Auth
-		if err = ct.Auth(c.smtpAuth); err != nil {
-			log.Println("Auth Error:",
-				err,
-				c.user,
-			)
-			return err
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(c.host, c.port), 30*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
+		return err
+	}
+	if implicitTLS {
+		conn = tls.Client(conn, cfg)
+	}
+	ct, err := smtp.NewClient(conn, c.host)
+	if err != nil {
+		return err
+	}
+	if !implicitTLS {
+		if ok, _ := ct.Extension("STARTTLS"); ok {
+			if err := ct.StartTLS(cfg); err != nil {
+				return err
+			}
+		} else if c.caFile != "" || c.secure == "LOGIN" {
+			return errStartTLS
 		}
 	}
-	// To && From
+	if ok, _ := ct.Extension("AUTH"); ok {
+		if c.smtpAuth != nil {
+			if err = ct.Auth(c.smtpAuth); err != nil {
+				return err
+			}
+		}
+	} else if c.secure == "LOGIN" {
+		return errAuth
+	}
 	if err = ct.Mail(m.From); err != nil {
-		log.Println("Mail Error:", err, m.From)
 		return err
 	}
-
-	for _, v := range m.To {
+	for _, v := range m.recipients() {
 		if err := ct.Rcpt(v); err != nil {
-			log.Println("Rcpt Error:", err, v)
 			return err
 		}
 	}
-
-	// Data
 	w, err := ct.Data()
 	if err != nil {
-		log.Println("Data Object Error:", err)
 		return err
 	}
-
-	_, err = w.Write(message.Bytes())
-	if err != nil {
-		log.Println("Write Data Object Error:", err)
+	if _, err = w.Write(message.Bytes()); err != nil {
 		return err
 	}
-
-	err = w.Close()
-	if err != nil {
-		log.Println("Data Object Close Error:", err)
+	if err = w.Close(); err != nil {
 		return err
 	}
-
-	ct.Quit()
+	// Closing DATA already received the server's final acceptance. A peer
+	// disconnect during QUIT must not cause a second delivery attempt.
+	_ = ct.Quit()
 	return nil
+}
+
+// DeliveryFailure returns only safe diagnostic categories. Server replies can
+// contain addresses, credentials or message content and must not be logged.
+func DeliveryFailure(err error) string {
+	var unknown x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
+	var mismatch x509.HostnameError
+	var reply *textproto.Error
+	var network net.Error
+	switch {
+	case errors.Is(err, errCAFile):
+		return "请检查 smtp_ca_file 的路径、读取权限和 PEM 格式"
+	case errors.Is(err, errStartTLS):
+		return "服务器未提供所需的 STARTTLS，请检查端口和加密方式"
+	case errors.Is(err, errAuth):
+		return "服务器未提供 AUTH 认证"
+	case errors.Is(err, errInvalidHeader):
+		return "邮件地址或邮件头格式无效"
+	case errors.As(err, &mismatch):
+		return "服务器证书与 smtp_host 不匹配"
+	case errors.As(err, &unknown):
+		return "服务器证书不受信任，请检查系统证书或 smtp_ca_file"
+	case errors.As(err, &invalid):
+		return "服务器证书无效，请检查有效期和证书链"
+	case errors.As(err, &reply):
+		return fmt.Sprintf("SMTP 服务器返回状态码 %d", reply.Code)
+	case errors.As(err, &network):
+		return "SMTP 网络连接失败，请检查主机、端口和网络"
+	default:
+		return "SMTP 通信失败，请检查加密方式及认证设置"
+	}
+}
+
+var errInvalidHeader = errors.New("invalid mail header")
+
+func validHeader(s string) bool {
+	return strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
+func parseAddress(raw string) (*mail.Address, error) {
+	if !validHeader(raw) {
+		return nil, errInvalidHeader
+	}
+	addr, err := mail.ParseAddress(raw)
+	if err != nil || !validHeader(addr.Name) || !validHeader(addr.Address) {
+		return nil, errInvalidHeader
+	}
+	return addr, nil
+}
+
+// Mail fields are exported. Validate again before either transport uses them.
+func (m Mail) addressHeaders() (string, string, error) {
+	for _, field := range []string{m.Headers, m.Subject, m.ReplyTo, m.RetReceipt, m.Charset, m.FromName} {
+		if !validHeader(field) {
+			return "", "", errInvalidHeader
+		}
+	}
+	for filename := range m.Files {
+		if !validHeader(filename) {
+			return "", "", errInvalidHeader
+		}
+	}
+	from, err := parseAddress(m.From)
+	if err != nil || from.Address != m.From || len(m.To) == 0 {
+		return "", "", errInvalidHeader
+	}
+	from.Name = m.FromName
+	to := make([]string, len(m.To))
+	for i, raw := range m.recipients() {
+		addr, err := parseAddress(raw)
+		if err != nil || addr.Address != raw {
+			return "", "", errInvalidHeader
+		}
+		if i >= len(m.To) {
+			continue
+		}
+		if i < len(m.ToName) {
+			if !validHeader(m.ToName[i]) {
+				return "", "", errInvalidHeader
+			}
+			addr.Name = m.ToName[i]
+		}
+		to[i] = addr.String()
+	}
+	return from.String(), strings.Join(to, ", "), nil
 }
 
 // AddTo will take a valid email address and store it in the mail.
 // It will return an error if the email is invalid.
 func (m *Mail) AddTo(email string) error {
 	//Parses a single RFC 5322 address, e.g. "Barry Gibbs <bg@example.com>"
-	parsedAddess, e := mail.ParseAddress(email)
+	parsedAddess, e := parseAddress(email)
 	if e != nil {
 		return e
 	}
@@ -320,6 +420,9 @@ func (m *Mail) AddToName(name string) {
 func (m *Mail) AddRecipient(receipient *mail.Address) {
 	m.To = append(m.To, receipient.Address)
 	if len(receipient.Name) > 0 {
+		for len(m.ToName) < len(m.To)-1 {
+			m.ToName = append(m.ToName, "")
+		}
 		m.ToName = append(m.ToName, receipient.Name)
 	}
 }
@@ -339,10 +442,32 @@ func (m *Mail) AddText(text string) {
 	m.Text = text
 }
 
+// AddSender accepts a mailbox or the display-name-only form documented by older releases.
+func (m *Mail) AddSender(sender, username string) error {
+	if !validHeader(sender) {
+		return errInvalidHeader
+	}
+	sender = strings.TrimSpace(sender)
+	if err := m.AddFrom(sender); err == nil {
+		return nil
+	}
+	// Never turn a malformed address, list or encoded header into a display name.
+	if strings.ContainsAny(sender, "@<>") || strings.Contains(sender, "=?") {
+		return errInvalidHeader
+	}
+	if err := m.AddFrom(username); err != nil {
+		return err
+	}
+	if sender != "" {
+		m.FromName = sender
+	}
+	return nil
+}
+
 // AddFrom will set the senders email
 func (m *Mail) AddFrom(from string) error {
 	//Parses a single RFC 5322 address, e.g. "Barry Gibbs <bg@example.com>"
-	parsedAddess, e := mail.ParseAddress(from)
+	parsedAddess, e := parseAddress(from)
 	if e != nil {
 		return e
 	}
@@ -353,7 +478,7 @@ func (m *Mail) AddFrom(from string) error {
 
 // AddBCC works like AddTo but for BCC
 func (m *Mail) AddBCC(email string) error {
-	parsedAddess, e := mail.ParseAddress(email)
+	parsedAddess, e := parseAddress(email)
 	if e != nil {
 		return e
 	}
@@ -454,7 +579,7 @@ func (a *loginAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
 
 func (a *loginAuth) Next(fromServer []byte, more bool) ([]byte, error) {
 	if more {
-		switch string(fromServer) {
+		switch strings.TrimSpace(string(fromServer)) {
 		case "Username:":
 			return []byte(a.username), nil
 		case "Password:":

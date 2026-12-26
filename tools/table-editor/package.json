@@ -9,7 +9,7 @@
     "build": "npm run build:release",
     "build:release": "webpack --mode production",
     "build:debug": "webpack --mode development",
-    "test": "node --test editor.test.cjs blog.test.cjs"
+    "test": "node --test editor.test.cjs blog.test.cjs security.test.cjs"
   },
   "dependencies": {
     "@susisu/mte-kernel": "1.0.0"

@@ -99,6 +99,10 @@ func TestDocumentPublicationFailure(t *testing.T) {
 	if doc.Release != published || doc.Content != draft || doc.Markdown != "新正文" {
 		t.Fatal("failed publication changed the draft or the previous release")
 	}
+	doc.Content = PendingPreview
+	if err := doc.ReleaseContent(); err == nil || doc.Release != published {
+		t.Fatal("bulk publication should skip unrendered drafts")
+	}
 	doc.Release = draft
 	doc.Processor()
 	if strings.Contains(doc.Release, "<div>") || !strings.Contains(doc.Release, "新正文") {
