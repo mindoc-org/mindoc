@@ -227,7 +227,7 @@ $(function () {
             shade: [0.1,'#fff'] //0.1透明度的白色背景
         });
 
-        $.get(window.editURL + $node.node.id ).done(function (res) {
+        $.get(window.editURL + $node.node.id, {rich_text: 1}).done(function (res) {
             layer.close(index);
 
             if(res.errcode === 0){
@@ -246,6 +246,9 @@ $(function () {
 
                 pushVueLists(res.data.attach);
 
+            }else if(res.errcode === 6013){
+                if (window.restoreCatalogSelection) restoreCatalogSelection();
+                layer.msg(res.message);
             }else{
                 layer.msg("文档加载失败");
             }
@@ -291,7 +294,7 @@ $(function () {
                 index = layer.load(1, {shade: [0.1,'#fff'] });
             },
             url :  window.editURL,
-            data : {"identify" : window.book.identify,"doc_id" : doc_id,"markdown" : content,"html" : html,"cover" : $is_cover ? "yes":"no","version": version},
+            data : {"identify" : window.book.identify,"doc_id" : doc_id,"rich_text": 1,"markdown" : content,"html" : html,"cover" : $is_cover ? "yes":"no","version": version},
             type :"post",
             dataType :"json",
             success : function (res) {
@@ -320,6 +323,9 @@ $(function () {
                     if(typeof callback === "function"){
                         callback();
                     }
+                }else if(res.errcode === 6013){
+                    if (window.restoreCatalogSelection) restoreCatalogSelection();
+                    layer.msg(res.message);
                 }else if(res.errcode === 6005){
                     var confirmIndex = layer.confirm(editormdLocales[lang].overrideModified, {
                         btn: [editormdLocales[lang].confirm, editormdLocales[lang].cancel] // 按钮
@@ -435,6 +441,7 @@ $(function () {
     }).on('loaded.jstree', function () {
         window.treeCatalog = $(this).jstree();
     }).on('select_node.jstree', function (node, selected, event) {
+        if (window.restoringCatalogSelection) return;
         // if(window.editor.menus.menuList.find((item) => item.key == 'save').$elem.hasClass('selected')) {
         //      if (confirm(window.editormdLocales[window.lang].contentUnsaved)) {
         //         saveDocument(false,function () {

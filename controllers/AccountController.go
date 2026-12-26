@@ -562,8 +562,6 @@ func (c *AccountController) Auth2AutoAccount() {
 		return
 	}
 
-	logs.Debug("member.Password: ", member.Password)
-	logs.Debug("hash: ", hash)
 	member.Password = hash
 
 	member.Role = conf.MemberGeneralRole
@@ -1180,7 +1178,7 @@ func (c *AccountController) Register() {
 		if password1 != password2 {
 			c.JsonResult(6003, i18n.Tr(c.Lang, "message.incorrect_confirm_password"))
 		}
-		if ok, err := regexp.MatchString(conf.RegexpEmail, email); !ok || err != nil || email == "" {
+		if !utils.ValidEmail(email) {
 			c.JsonResult(6004, i18n.Tr(c.Lang, "message.email_invalid_format"))
 		}
 		// 如果开启了验证码
@@ -1219,14 +1217,25 @@ func (c *AccountController) FindPassword() {
 
 	if c.Ctx.Input.IsPost() {
 
-		email := c.GetString("email")
+		inputEmail := c.GetString("email")
 		captcha := c.GetString("code")
 
-		if email == "" {
+		if inputEmail == "" {
 			c.JsonResult(6005, i18n.Tr(c.Lang, "message.email_empty"))
+		}
+		m := mail.NewMail()
+		if !utils.ValidEmail(inputEmail) {
+			c.JsonResult(6004, i18n.Tr(c.Lang, "message.email_invalid_format"))
+			return
 		}
 		if !mailConf.EnableMail {
 			c.JsonResult(6004, i18n.Tr(c.Lang, "message.mail_service_not_enable"))
+			return
+		}
+		if err := m.AddSender(mailConf.FormUserName, mailConf.SmtpUserName); err != nil {
+			logs.Error("SMTP 发件人配置无效，请检查 form_user_name 和 smtp_user_name")
+			c.JsonResult(6008, i18n.Tr(c.Lang, "message.failed_send_mail"))
+			return
 		}
 
 		// 如果开启了验证码
@@ -1237,7 +1246,7 @@ func (c *AccountController) FindPassword() {
 			}
 		}
 
-		member, err := models.NewMember().FindByFieldFirst("email", email)
+		member, err := models.NewMember().FindByFieldFirst("email", inputEmail)
 		if err != nil {
 			c.JsonResult(6006, i18n.Tr(c.Lang, "message.email_not_exist"))
 		}
@@ -1246,6 +1255,13 @@ func (c *AccountController) FindPassword() {
 		}
 		if member == nil || member.AuthMethod == conf.AuthMethodLDAP {
 			c.JsonResult(6011, i18n.Tr(c.Lang, "message.account_not_support_retrieval"))
+		}
+
+		// 数据库可能忽略大小写，收件人、限频和重置链接统一使用账号登记的邮箱。
+		email := member.Email
+		if !utils.ValidEmail(email) || m.AddTo(email) != nil {
+			c.JsonResult(6004, i18n.Tr(c.Lang, "message.email_invalid_format"))
+			return
 		}
 
 		count, err := models.NewMemberToken().FindSendCount(email, time.Now().Add(-1*time.Hour), time.Now())
@@ -1280,7 +1296,7 @@ func (c *AccountController) FindPassword() {
 			c.JsonResult(6003, i18n.Tr(c.Lang, "message.failed_send_mail"))
 		}
 
-		go func(mailConf *conf.SmtpConf, email string, body string) {
+		go func() {
 
 			mailConfig := &mail.SMTPConfig{
 				Username: mailConf.SmtpUserName,
@@ -1288,45 +1304,18 @@ func (c *AccountController) FindPassword() {
 				Host:     mailConf.SmtpHost,
 				Port:     mailConf.SmtpPort,
 				Secure:   mailConf.Secure,
+				CAFile:   mailConf.SmtpCAFile,
 				Identity: "",
 			}
-			logs.Info(mailConfig)
-
-			c := mail.NewSMTPClient(mailConfig)
-			m := mail.NewMail()
-
-			m.AddFrom(mailConf.FormUserName)
-			m.AddFromName(mailConf.FormUserName)
+			client := mail.NewSMTPClient(mailConfig)
 			m.AddSubject("找回密码")
 			m.AddHTML(body)
-			m.AddTo(email)
-
-			if e := c.Send(m); e != nil {
-				logs.Error("发送邮件失败：" + e.Error())
+			if err := client.Send(m); err != nil {
+				logs.Error("发送找回密码邮件失败，%s", mail.DeliveryFailure(err))
 			} else {
-				logs.Info("邮件发送成功：" + email)
+				logs.Info("邮件发送成功")
 			}
-			//auth := smtp.PlainAuth(
-			//	"",
-			//	mail_conf.SmtpUserName,
-			//	mail_conf.SmtpPassword,
-			//	mail_conf.SmtpHost,
-			//)
-			//
-			//mime := "MIME-version: 1.0;\nContent-Type: text/html; charset=\"UTF-8\";\n\n"
-			//subject := "Subject: 找回密码!\n"
-			//
-			//err = smtp.SendMail(
-			//	mail_conf.SmtpHost+":"+strconv.Itoa(mail_conf.SmtpPort),
-			//	auth,
-			//	mail_conf.FormUserName,
-			//	[]string{email},
-			//	[]byte(subject+mime+"\n"+body),
-			//)
-			//if err != nil {
-			//	logs.Error("邮件发送失败 => ", email, err)
-			//}
-		}(mailConf, email, body)
+		}()
 
 		c.JsonResult(0, "ok", conf.URLFor("AccountController.Login"))
 	}

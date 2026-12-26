@@ -385,14 +385,14 @@ $(function () {
             });
         } else if (name === "release") {
             if (Object.prototype.toString.call(window.documentCategory) === '[object Array]' && window.documentCategory.length > 0) {
-                if ($("#markdown-save").hasClass('change')) {
-                    var confirm_result = confirm(editormdLocales[lang].contentUnsaved);
-                    if (confirm_result) {
-                        saveDocument(false, releaseBook);
-                        return;
-                    }
+                var changed = $("#markdown-save").hasClass('change');
+                var pending = window.selectNode && window.selectNode.previewPending;
+                if (changed ? confirm(editormdLocales[lang].contentUnsaved) : pending) {
+                    saveDocument(false, function (readyToPublish) {
+                        if (readyToPublish) releaseBook();
+                    });
+                    return;
                 }
-
                 releaseBook();
             } else {
                 layer.msg(editormdLocales[lang].noDocNeedPublish)
@@ -475,7 +475,6 @@ $(function () {
                 try {
                     window.editor.clear();
                     window.editor.insertValue(res.data.markdown);
-                    resetEditorChanged(false);
                     window.editor.setCursor({ line: 0, ch: 0 });
                 } catch (e) {
                     console.log(e);
@@ -483,6 +482,8 @@ $(function () {
                 var node = { "id": res.data.doc_id, 'parent': res.data.parent_id === 0 ? '#' : res.data.parent_id, "text": res.data.doc_name, "identify": res.data.identify, "version": res.data.version };
                 pushDocumentCategory(node);
                 window.selectNode = node;
+                node.previewPending = !!editormd.pendingPreview && res.data.content === editormd.pendingPreview;
+                resetEditorChanged(false);
                 // 更新浏览器地址栏和预览链接
                 var docIdentify = res.data.identify;
                 if (docIdentify && window.history) {
@@ -499,6 +500,9 @@ $(function () {
                 }
                 pushVueLists(res.data.attach);
                 setLastSelectNode($node);
+            } else if (res.errcode === 6013) {
+                if (window.restoreCatalogSelection) restoreCatalogSelection();
+                layer.msg(res.message);
             } else {
                 layer.msg(editormdLocales[lang].loadDocFailed);
             }
@@ -549,8 +553,9 @@ $(function () {
             timeout: 30000,
             dataType: "json",
             success: function (res) {
-                if (res.errcode === 0) {
+                if (res.errcode === 0 || res.errcode === 6012) {
                     if (window.selectNode && window.selectNode.id == doc_id) {
+                        window.selectNode.previewPending = res.errcode === 6012;
                         resetEditorChanged(window.editor.getMarkdown() !== content);
                     }
                     for (var i in window.documentCategory) {
@@ -568,8 +573,15 @@ $(function () {
                             window.documentCategory[i].version = res.data.version;
                         }
                     });
-                    if (typeof callback === "function") {
-                        callback();
+                    if (res.errcode === 6012) {
+                        layer.msg(res.message);
+                    }
+                    if (typeof callback === "function" && window.selectNode && window.selectNode.id == doc_id) {
+                        if (window.editor.getMarkdown() === content) {
+                            callback(res.errcode === 0);
+                        } else if (window.restoreCatalogSelection) {
+                            restoreCatalogSelection();
+                        }
                     }
 
                 } else if (res.errcode === 6005) {
@@ -580,6 +592,7 @@ $(function () {
                         saveDocument(true, callback);
                     });
                 } else {
+                    if (res.errcode === 6013 && window.restoreCatalogSelection) restoreCatalogSelection();
                     layer.msg(res.message);
                 }
             },
@@ -602,7 +615,10 @@ $(function () {
         if ($is_change) {
             $("#markdown-save").removeClass('disabled').addClass('change');
         } else {
-            $("#markdown-save").removeClass('change').addClass('disabled');
+            // A persisted draft can be manually rendered again, but it must not
+            // trigger autosave or an unsaved-changes warning.
+            $("#markdown-save").removeClass('change').toggleClass('disabled',
+                !(window.selectNode && window.selectNode.previewPending));
         }
     }
 
@@ -723,6 +739,7 @@ $(function () {
         //如果没有选中节点则选中默认节点
         // openLastSelectedNode();
     }).on('select_node.jstree', function (node, selected) {
+        if (window.restoringCatalogSelection) return;
 
         if ($("#markdown-save").hasClass('change')) {
             if (confirm(window.editormdLocales[window.lang].contentUnsaved)) {

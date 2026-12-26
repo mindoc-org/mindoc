@@ -89,46 +89,91 @@ func FilterEditorHTML(input string) string {
 	return html.EscapeString(input)
 }
 
+var articleRaster = regexp.MustCompile(`(?i)^data:image/(?:png|jpe?g|gif|webp|avif|bmp);base64,`)
+
+// Check schemes after HTML entity decoding and browser URL whitespace handling.
+func articleURL(tag, attr, raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "#"
+	}
+	i := strings.IndexAny(s, ":/?#")
+	if i < 0 || s[i] != ':' {
+		return raw
+	}
+	scheme := strings.ToLower(s[:i])
+	switch scheme {
+	case "https", "http":
+		return raw
+	case "mailto", "tel", "sms", "ftp":
+		if attr == "href" && (tag == "a" || tag == "area") {
+			return raw
+		}
+	case "data":
+		if tag == "img" && attr == "src" && articleRaster.MatchString(s) {
+			return raw
+		}
+	}
+	return "#"
+}
+
+// ArticleLink checks generated attachment and navigation links.
+func ArticleLink(raw string) string { return articleURL("a", "href", raw) }
+
 func filterFragment(input string) (*goquery.Document, error) {
 	docQuery, err := goquery.NewDocumentFromReader(strings.NewReader(input))
 	if err != nil {
 		return nil, err
 	}
-	docQuery.Find("script").Remove()
-	docQuery.Find("form").Remove()
-	docQuery.Find("link").Remove()
-	docQuery.Find("applet").Remove()
-	docQuery.Find("frame").Remove()
-	docQuery.Find("meta").Remove()
+	docQuery.Find("script,form,link,applet,frame,meta,base,object,embed,animate,animateMotion,animateTransform,set").Remove()
 	if !conf.GetEnableIframe() {
 		docQuery.Find("iframe").Remove()
 	}
-	docQuery.Find("*").Each(func(i int, selection *goquery.Selection) {
-
-		if href, ok := selection.Attr("href"); ok && strings.HasPrefix(href, "javascript:") {
-			selection.SetAttr("href", "#")
+	docQuery.Find("*").Each(func(_ int, sel *goquery.Selection) {
+		node := sel.Get(0)
+		attrs := node.Attr[:0]
+		for _, a := range node.Attr {
+			key := strings.ToLower(a.Key)
+			if strings.HasPrefix(key, "on") {
+				continue
+			}
+			switch key {
+			// Article markup must not control the surrounding Bootstrap UI.
+			case "srcdoc", "formaction", "data-target", "data-parent", "data-toggle",
+				"data-dismiss", "data-slide", "data-slide-to", "data-ride", "data-spy",
+				"data-remote", "data-html":
+				continue
+			case "href", "src", "xlink:href", "poster", "background":
+				a.Val = articleURL(node.Data, key, a.Val)
+			case "srcset":
+				if !safeSrcset(a.Val) {
+					continue
+				}
+			}
+			attrs = append(attrs, a)
 		}
-		if src, ok := selection.Attr("src"); ok && strings.HasPrefix(src, "javascript:") {
-			selection.SetAttr("src", "#")
+		node.Attr = attrs
+		if node.Data == "img" {
+			if src, ok := sel.Attr("src"); ok && src == "#" {
+				sel.RemoveAttr("src")
+				if _, hasCandidates := sel.Attr("srcset"); !hasCandidates {
+					sel.Remove()
+				}
+			}
 		}
-
-		selection.RemoveAttr("onafterprint").
-			RemoveAttr("onbeforeprint").
-			RemoveAttr("onbeforeunload").
-			RemoveAttr("onload").
-			RemoveAttr("onclick").
-			RemoveAttr("onkeydown").
-			RemoveAttr("onkeypress").
-			RemoveAttr("onkeyup").
-			RemoveAttr("ondblclick").
-			RemoveAttr("onmousedown").
-			RemoveAttr("onmousemove").
-			RemoveAttr("onmouseout").
-			RemoveAttr("onmouseover").
-			RemoveAttr("onmouseup")
 	})
 
 	return docQuery, nil
+}
+
+func safeSrcset(value string) bool {
+	for _, candidate := range strings.Split(value, ",") {
+		fields := strings.Fields(candidate)
+		if len(fields) == 0 || articleURL("img", "srcset", fields[0]) == "#" {
+			return false
+		}
+	}
+	return true
 }
 
 func renderArticle(docQuery *goquery.Document) (string, error) {

@@ -31,6 +31,9 @@ func (c *SettingController) Index() {
 		if email == "" {
 			c.JsonResult(601, i18n.Tr(c.Lang, "message.email_empty"))
 		}
+		if !utils.ValidEmail(email) {
+			c.JsonResult(601, i18n.Tr(c.Lang, "message.email_invalid_format"))
+		}
 		member := c.Member
 		member.Email = email
 		member.Phone = phone

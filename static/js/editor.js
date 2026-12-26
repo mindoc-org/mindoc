@@ -28,6 +28,19 @@
     });
 })(window.katex);
 
+// jsTree emits select_node even with suppress_event set. Keep the current
+// editor buffer intact when a document switch cannot finish.
+function restoreCatalogSelection() {
+    if (!window.treeCatalog || (window.selectNode && window.treeCatalog.is_selected(window.selectNode.id))) return;
+    window.restoringCatalogSelection = true;
+    try {
+        window.treeCatalog.deselect_all(true);
+        if (window.selectNode) window.treeCatalog.select_node(window.selectNode.id, true, true);
+    } finally {
+        window.restoringCatalogSelection = false;
+    }
+}
+
 /**
  * 打开最后选中的节点
  */

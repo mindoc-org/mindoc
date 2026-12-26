@@ -9,11 +9,14 @@ done
 for mode in custom empty; do
     docker run --rm -i -e TEST_CONFIG="$mode" --network none --read-only --user 10001:10001 "${mounts[@]}" \
         --entrypoint /bin/bash "$image" -seu <<'EOF'
+test -s /etc/ssl/certs/ca-certificates.crt
 test -s lib/jieba/jieba.dict.utf8
 test -s lib/time/zoneinfo.zip
 sample=__default_assets__/conf/app.conf.example
 if [[ "$TEST_CONFIG" = custom ]]; then
     sed 's|^db_database=.*|db_database=./database/custom.db|' "$sample" >conf/app.conf.example
+    # Preserve the SMTP settings of an existing install without the new CA option.
+    sed -i '/^smtp_ca_file=/d;s/^form_user_name=.*/form_user_name="MinDoc Docs"/' conf/app.conf.example
     mkdir -p views/blog
     echo custom-template >views/blog/manage_edit.tpl
     echo custom-theme >static/theme.css

@@ -17,7 +17,7 @@ def digest(data):
 
 paths = ["static", "views", "conf/lang", "conf/app.conf.example", "lib/jieba", "lib/time/zoneinfo.zip"]
 history = {}
-for ref in [*git("tag", "--list", "v2.*").decode().splitlines(), "5863e0b", "6ef419a", "237af61", "432ec85"]:
+for ref in [*git("tag", "--list", "v2.*").decode().splitlines(), "5863e0b", "6ef419a", "237af61", "432ec85", "83bf133"]:
     for entry in git("ls-tree", "-rz", ref, "--", *paths).split(b"\0"):
         if not entry:
             continue

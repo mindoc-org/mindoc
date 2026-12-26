@@ -322,7 +322,7 @@ func (m *Member) Add() error {
 	if m.Email == "" {
 		return errors.New("邮箱不能为空")
 	}
-	if ok, err := regexp.MatchString(conf.RegexpEmail, m.Email); !ok || err != nil || m.Email == "" {
+	if !utils.ValidEmail(m.Email) {
 		return errors.New("邮箱格式不正确")
 	}
 	if m.AuthMethod == "local" {
@@ -482,7 +482,7 @@ func (m *Member) Valid(is_hash_password bool) error {
 		m.Status = 0
 	}
 	//邮箱格式校验
-	if ok, err := regexp.MatchString(conf.RegexpEmail, m.Email); !ok || err != nil || m.Email == "" {
+	if !utils.ValidEmail(m.Email) {
 		return ErrMemberEmailFormatError
 	}
 	//如果是未加密密码，需要校验密码格式

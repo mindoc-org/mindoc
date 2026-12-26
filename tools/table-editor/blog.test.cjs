@@ -3,16 +3,25 @@ const path = require('node:path')
 const { test } = require('node:test')
 const { chromium } = require('playwright')
 
-for (const [script, legacy] of [['editormd.min.js', false], ['editormd.js', false], ['editormd.min.js', true]]) {
-  test(`${script} ${legacy ? 'custom legacy' : 'current'} template preserves formulas and pending changes`, async t => {
+for (const [script, legacy, filter] of [
+  ['editormd.min.js', false, 'normal'], ['editormd.js', false, 'normal'], ['editormd.min.js', true, 'normal'],
+  ['editormd.js', false, 'delayed'], ['editormd.min.js', false, 'failed']
+]) {
+  test(`${script} ${legacy ? 'custom legacy' : 'current'} template with ${filter} filter preserves pending changes`, async t => {
     const browser = await chromium.launch()
     t.after(() => browser.close())
     const page = await browser.newPage()
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
     const assets = path.resolve(__dirname, '../../static')
-    await page.route('**/*', route => {
+    let release
+    const ready = new Promise(resolve => { release = resolve })
+    await page.route('**/*', async route => {
       const url = new URL(route.request().url())
+      if (url.pathname.endsWith('/xss.js')) {
+        if (filter === 'failed') return route.abort()
+        if (filter === 'delayed') await ready
+      }
       if (url.origin !== 'https://mindoc.test' || !url.pathname.startsWith('/docs/static/')) {
         return route.abort()
       }
@@ -37,15 +46,48 @@ for (const [script, legacy] of [['editormd.min.js', false], ['editormd.js', fals
       <script src="editor.md/${script}"></script>
       <script src="js/editor.js"></script>
       <script src="js/blog.js"></script>
-    `)
+    `, { waitUntil: 'domcontentloaded' })
     await page.waitForFunction(() => window.editor?.cm)
     const preview = page.locator('.editormd-preview-container')
+    if (filter !== 'normal') {
+      await preview.locator('pre').waitFor({ timeout: 5000 })
+      const raw = '<em>预览</em>\n\n原文 $$a^2$$'
+      await page.evaluate(value => {
+        editor.cm.setValue(value)
+        $.ajax = options => {
+          window.draft = options.data
+          options.success({ errcode: 6012, message: 'draft', data: {version: 9, document_version: 11} })
+        }
+        editor.cm.focus()
+      }, raw)
+      await page.keyboard.press('Control+s')
+      const draft = await page.evaluate(() => window.draft)
+      assert.equal(draft.content, raw)
+      assert.deepEqual(await page.evaluate(() => [window.blogVersion, window.documentVersion]), [9, 11])
+      assert.equal(draft.htmlContent, '<!--mindoc:preview-pending-->')
+      assert.equal(await preview.locator('em').count(), 0)
+      assert.equal(await preview.locator('pre').textContent(), raw)
+      assert.doesNotMatch(draft.htmlContent, /<em>/)
+      if (filter === 'failed') {
+        assert.deepEqual(errors, [])
+        return
+      }
+      release()
+      await preview.locator('em').waitFor({ timeout: 5000 })
+      assert.equal(await page.evaluate(() => editor.getMarkdown()), raw)
+      assert.equal(await page.locator('#markdown-save.change').count(), 1)
+      await page.keyboard.press('Control+s')
+      const retry = await page.evaluate(() => window.draft)
+      assert.equal(retry.version, 9)
+      assert.equal(retry.documentVersion, 11)
+      assert.match(retry.htmlContent, /class="katex"/)
+    }
     await preview.locator('.katex').waitFor({ state: 'visible', timeout: 5000 })
     assert.equal(await page.locator('script[src*="katex/"]').count(), legacy ? 1 : 2)
     assert.equal(await preview.locator('annotation').textContent(), 'a^2')
     if (!legacy) assert.equal(await page.evaluate(() => typeof window.renderMathInElement), 'function')
     const dirty = () => page.locator('#markdown-save.change').count()
-    assert.equal(await dirty(), 0)
+    assert.equal(await dirty(), filter === 'delayed' ? 1 : 0)
     const markdown = '正文 **加粗** 和 $$x^2$$\n\n```math\ny=1\n```'
     await page.evaluate(text => editor.cm.setValue(text), markdown)
     await preview.locator('.katex-display .katex').waitFor({ state: 'visible', timeout: 5000 })

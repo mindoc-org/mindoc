@@ -225,7 +225,7 @@ func (c *BookController) SaveBook() {
 	bookResult.Description = description
 	bookResult.CommentStatus = commentStatus
 
-	logs.Info("用户 [", c.Member.Account, "] 修改了项目 ->", book)
+	logs.Info("用户 [", c.Member.Account, "] 修改了项目 ->", book.BookId)
 
 	c.JsonResult(0, "ok", bookResult)
 }
@@ -556,7 +556,7 @@ func (c *BookController) Create() {
 			logs.Error(err)
 		}
 
-		logs.Info("用户[", c.Member.Account, "]创建了项目 ->", book)
+		logs.Info("用户[", c.Member.Account, "]创建了项目 ->", book.BookId)
 		c.JsonResult(0, "ok", bookResult)
 	}
 	c.JsonResult(6001, "error")
@@ -637,14 +637,26 @@ func (c *BookController) Import() {
 		c.JsonResult(6006, i18n.Tr(c.Lang, "message.project_id_existed"))
 	}
 
-	tempPath := filepath.Join(os.TempDir(), c.CruSession.SessionID(context.TODO()))
+	var tempDir string
 
-	os.MkdirAll(tempPath, 0766)
+	if strings.EqualFold(ext, ".docx") {
+		tempDir, err = os.MkdirTemp("", "mindoc-word-")
+	} else {
+		tempDir = filepath.Join(os.TempDir(), c.CruSession.SessionID(context.TODO()))
+		err = os.MkdirAll(tempDir, 0766)
+	}
+	if err != nil {
+		c.JsonResult(6004, i18n.Tr(c.Lang, "message.upload_failed"))
+		return
+	}
 
-	tempPath = filepath.Join(tempPath, moreFile.Filename)
+	tempPath := filepath.Join(tempDir, filepath.Base(moreFile.Filename))
 
 	err = c.SaveToFile("import-file", tempPath)
 	if err != nil {
+		if strings.EqualFold(ext, ".docx") {
+			os.RemoveAll(tempDir)
+		}
 		c.JsonResult(6004, i18n.Tr(c.Lang, "message.upload_failed"))
 	}
 
@@ -669,10 +681,15 @@ func (c *BookController) Import() {
 	if strings.EqualFold(ext, ".zip") {
 		go book.ImportBook(tempPath, c.Lang)
 	} else if strings.EqualFold(ext, ".docx") {
-		go book.ImportWordBook(tempPath, c.Lang)
+		go func(lang string) {
+			defer os.RemoveAll(tempDir)
+			if err := book.ImportWordBook(tempPath, lang); err != nil {
+				logs.Error("导入 Word 项目失败 [%s]: %v", identify, err)
+			}
+		}(c.Lang)
 	}
 
-	logs.Info("用户[", c.Member.Account, "]导入了项目 ->", book)
+	logs.Info("用户[", c.Member.Account, "]提交项目导入 ->", identify)
 
 	c.JsonResult(0, "项目正在后台转换中，请稍后查看")
 }
@@ -745,7 +762,7 @@ func (c *BookController) Delete() {
 		logs.Error("删除项目 => ", err)
 		c.JsonResult(6003, "删除失败")
 	}
-	logs.Info("用户[", c.Member.Account, "]删除了项目 ->", bookResult)
+	logs.Info("用户[", c.Member.Account, "]删除了项目 ->", bookResult.BookId)
 	c.JsonResult(0, "ok")
 }
 

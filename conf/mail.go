@@ -1,6 +1,7 @@
 package conf
 
 import (
+	"os"
 	"strings"
 
 	"github.com/beego/beego/v2/server/web"
@@ -13,6 +14,7 @@ type SmtpConf struct {
 	SmtpHost     string
 	SmtpPassword string
 	SmtpPort     int
+	SmtpCAFile   string
 	FormUserName string
 	MailExpired  int
 	Secure       string
@@ -39,7 +41,9 @@ func GetMailConfig() *SmtpConf {
 		SmtpPassword: password,
 		FormUserName: form_user_name,
 		SmtpPort:     smtp_port,
-		Secure:       secure,
+		// Older installations do not have the environment placeholder in app.conf.
+		SmtpCAFile: strings.TrimSpace(web.AppConfig.DefaultString("smtp_ca_file", os.Getenv("MINDOC_SMTP_CA_FILE"))),
+		Secure:     secure,
 	}
 	return c
 }

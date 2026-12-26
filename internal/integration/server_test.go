@@ -32,7 +32,7 @@ func check(t *testing.T, err error) {
 }
 
 // Run the real startup sequence against an isolated SQLite installation.
-func startServer(t *testing.T, dir string, public bool) (string, func(string) error) {
+func startServer(t *testing.T, dir string, public bool, extraEnv ...string) (string, func(string) error) {
 	t.Helper()
 	root := filepath.Join("..", "..")
 	binary := filepath.Join(dir, "mindoc.exe")
@@ -59,6 +59,7 @@ func startServer(t *testing.T, dir string, public bool) (string, func(string) er
 		"MINDOC_CACHE=true", "MINDOC_CACHE_PROVIDER=file", "MINDOC_CONFIG_AUTO_DELAY=0",
 		"MINDOC_ENABLE_EXPORT=true",
 	}
+	env = append(env, extraEnv...)
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		if !strings.HasPrefix(strings.ToUpper(key), "MINDOC_") && !strings.EqualFold(key, "BEEGO_RUNMODE") {
@@ -165,10 +166,13 @@ func TestDocumentLifecycle(t *testing.T) {
 	request("/manager", nil, 302)
 	request(api, nil, 302)
 	request("/login", nil, 200)
+	post("/find_password", url.Values{"email": {"one@example.org,two@example.org"}}, 6004)
 	post("/login", url.Values{"account": {"admin"}, "password": {"wrong"}}, 500)
 	request(api, nil, 302)
 	post("/login", url.Values{"account": {"admin"}, "password": {"123456"}}, 0)
 	request("/manager", nil, 200)
+	post("/setting", url.Values{"email": {"user@example.org\r\ninvalid"}}, 601)
+	post("/manager/users/edit/1", url.Values{"email": {"user@example.org,other@example.org"}}, 6004)
 	db, err := sql.Open("sqlite3", filepath.Join(dir, "database/mindoc.db")+"?_busy_timeout=5000")
 	check(t, err)
 	defer db.Close()
@@ -198,6 +202,8 @@ func TestDocumentLifecycle(t *testing.T) {
 	if !strings.Contains(home, "&lt;div&gt;嵌套内容") || strings.Contains(home, deep) {
 		t.Fatal("invalid legacy HTML must be displayed as text")
 	}
+	_, err = db.Exec("UPDATE md_members SET real_name='作者 <A> & B' WHERE member_id=1")
+	check(t, err)
 	content := url.Values{
 		"markdown": {"# 回归测试"},
 		"html":     {"<h1>回归测试</h1><p>MinDoc &amp; Go</p><p>publishedmarker</p>"},
@@ -239,6 +245,9 @@ func TestDocumentLifecycle(t *testing.T) {
 	}
 	waitPublished("<h1>回归测试</h1>")
 	waitIndex(1, 1, "publishedmarker")
+	if !strings.Contains(load().Release, "作者 &lt;A&gt; &amp; B") {
+		t.Fatal("footer name must be rendered as text")
+	}
 	if load().Markdown != "# 回归测试" {
 		t.Fatal("saved Markdown missing")
 	}
@@ -254,6 +263,13 @@ func TestDocumentLifecycle(t *testing.T) {
 	waitPublished("更新后的正文")
 	if !strings.Contains(request("/docs/mindoc/1", nil, 200), "更新后的正文") {
 		t.Fatal("republishing did not refresh the cached document")
+	}
+	const pendingHTML = "<!--mindoc:preview-pending-->"
+	for _, draft := range []string{"待预览", ""} {
+		post(api, url.Values{"cover": {"yes"}, "markdown": {draft}, "html": {pendingHTML}}, 6012)
+		if got := load(); got.Markdown != draft || got.Content != pendingHTML || !strings.Contains(got.Release, "更新后的正文") {
+			t.Fatal("preview fallback changed the published document or lost the draft")
+		}
 	}
 	// Advance the revision after the draft write but before its asynchronous publication.
 	_, err = db.Exec(`CREATE TRIGGER advance_version AFTER UPDATE OF markdown ON md_documents
@@ -289,6 +305,12 @@ func TestDocumentLifecycle(t *testing.T) {
 	waitIndex(2, 1, "")
 	post(edit, url.Values{"blogId": {"1"}, "content": {"文章"}, "htmlContent": {"<p>原文</p><p>publishedblog</p>"}}, 0)
 	waitIndex(2, 1, "publishedblog")
+	post(edit, url.Values{"blogId": {"1"}, "content": {"预览待恢复"}, "htmlContent": {pendingHTML}}, 6012)
+	var pending, published string
+	check(t, db.QueryRow("SELECT blog_content,blog_release FROM md_blogs WHERE blog_id=1").Scan(&pending, &published))
+	if pending != "预览待恢复" || !strings.Contains(published, "publishedblog") || strings.Contains(published, "预览待恢复") {
+		t.Fatal("unavailable preview must only update the draft")
+	}
 	post(edit, url.Values{"blogId": {"1"}, "content": {"新草稿 &amp; <示例>"}, "htmlContent": {deep}}, 6012)
 	var draft, release string
 	check(t, db.QueryRow("SELECT blog_content,blog_release FROM md_blogs WHERE blog_id=1").Scan(&draft, &release))
@@ -312,6 +334,33 @@ func TestDocumentLifecycle(t *testing.T) {
 		"title": {"关联文章"}, "blog_type": {"1"}, "bookIdentify": {"mindoc"}, "documentIdentify": {before.Identify},
 	}, 0)
 	waitIndex(2, 2, "")
+	post(edit, url.Values{"blogId": {"2"}, "content": {"关联预览"}, "htmlContent": {pendingHTML}}, 6012)
+	if got := load(); got.Release != before.Release || got.Markdown != "关联预览" || got.Content != pendingHTML {
+		t.Fatal("pending preview replaced linked content")
+	}
+	// A pending linked draft must never appear in an HTML editor as a blank page.
+	for _, editor := range []string{"html", "new_html", "froala"} {
+		_, err = db.Exec("UPDATE md_books SET editor=? WHERE identify='mindoc'", editor)
+		check(t, err)
+		var result struct{ ErrCode int }
+		check(t, json.Unmarshal([]byte(request(api, nil, 200)), &result))
+		if result.ErrCode != 6013 {
+			t.Fatalf("%s opened a pending draft as HTML", editor)
+		}
+		post(api, url.Values{"cover": {"yes"}, "markdown": {""}, "html": {"<p></p>"}}, 6013)
+	}
+	_, err = db.Exec("UPDATE md_books SET editor='markdown' WHERE identify='mindoc'")
+	check(t, err)
+	// An HTML tab can still be open after the project switches back to Markdown.
+	var staleTab struct{ ErrCode int }
+	check(t, json.Unmarshal([]byte(request(api+"?rich_text=1", nil, 200)), &staleTab))
+	if staleTab.ErrCode != 6013 {
+		t.Fatal("old HTML tab opened a pending draft after the project changed editor")
+	}
+	post(api, url.Values{"rich_text": {"1"}, "cover": {"yes"}, "html": {"<p></p>"}}, 6013)
+	if got := load(); got.Release != before.Release || got.Markdown != "关联预览" || got.Content != pendingHTML {
+		t.Fatal("rich text save overwrote pending draft")
+	}
 	post(edit, url.Values{"blogId": {"2"}, "content": {"关联草稿"}, "htmlContent": {deep}}, 6012)
 	if got := load(); got.Release != before.Release || got.Markdown != "关联草稿" || got.Content != deep {
 		t.Fatal("failed linked publication must only change the draft")
@@ -338,6 +387,18 @@ func TestDocumentLifecycle(t *testing.T) {
 	if load() != before {
 		t.Fatal("invalid history changed the draft or the published content")
 	}
+	var previousSnapshot string
+	check(t, db.QueryRow("SELECT published_markdown FROM md_documents WHERE document_id=1").Scan(&previousSnapshot))
+	restore(pendingHTML, 0)
+	if got := load(); got.Content != pendingHTML || got.Markdown != "历史" || got.Release != before.Release {
+		t.Fatal("pending history must restore only the draft")
+	}
+	check(t, db.QueryRow("SELECT published_markdown FROM md_documents WHERE document_id=1").Scan(&snapshot))
+	if snapshot != previousSnapshot {
+		t.Fatal("restoring a pending draft changed the published snapshot")
+	}
+	post(api, url.Values{"cover": {"yes"}, "markdown": {"历史"}, "html": {"<p>重新渲染</p>"}}, 0)
+	waitPublished("重新渲染")
 	const history = "<p>历史正文</p><form>filtered</form>"
 	restore(history, 0)
 	waitPublished("历史正文")

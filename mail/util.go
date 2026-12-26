@@ -25,7 +25,7 @@ func SendMail(subject string, content string, receiver, sender string,
 	if err != nil {
 		return err
 	}
-	err = m.AddFrom(sender)
+	err = m.AddSender(sender, smtpConfig.Username)
 	if err != nil {
 		return err
 	}

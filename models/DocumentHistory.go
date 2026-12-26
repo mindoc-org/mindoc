@@ -91,9 +91,13 @@ func (m *DocumentHistory) Restore(historyId, docId, uid int) error {
 	if err != nil {
 		return err
 	}
-	release, _, err := parsePublication(m.Content)
-	if err != nil {
-		return err
+	pending := m.Content == PendingPreview
+	var release string
+	if !pending {
+		release, _, err = parsePublication(m.Content)
+		if err != nil {
+			return err
+		}
 	}
 	history := NewDocumentHistory()
 	history.DocumentId = docId
@@ -110,9 +114,14 @@ func (m *DocumentHistory) Restore(historyId, docId, uid int) error {
 
 	history.InsertOrUpdate()
 
-	doc.DocumentName = m.DocumentName
 	doc.Content = m.Content
 	doc.Markdown = m.Markdown
+	if pending {
+		// Restore the source without replacing the public snapshot or its index.
+		doc.ModifyAt = uid
+		return doc.SaveDraft(o, false)
+	}
+	doc.DocumentName = m.DocumentName
 	doc.PublishedMarkdown = m.Markdown
 	doc.Release = release
 	doc.Version = max(doc.Version+1, time.Now().Unix())

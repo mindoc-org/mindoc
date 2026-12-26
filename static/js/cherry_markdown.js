@@ -274,7 +274,7 @@ $(function () {
                 customMenuToolsName: customMenuTools,
             },
         },
-        drawioIframeUrl: '/static/cherry/drawio_demo.html',
+        drawioIframeUrl: '/static/cherry/drawio_demo.html?v=2',
         editor: {
             defaultModel: 'edit&preview',
             height: "100%",
@@ -339,6 +339,9 @@ $(function () {
                 }
                 pushVueLists(res.data.attach);
                 setLastSelectNode($node);
+            } else if (res.errcode === 6013) {
+                if (window.restoreCatalogSelection) restoreCatalogSelection();
+                layer.msg(res.message);
             } else {
                 layer.msg(editormdLocales[lang].loadDocFailed);
             }
@@ -419,6 +422,7 @@ $(function () {
                         saveDocument(true, callback);
                     });
                 } else {
+                    if (res.errcode === 6013 && window.restoreCatalogSelection) restoreCatalogSelection();
                     layer.msg(res.message);
                 }
             },
@@ -622,6 +626,7 @@ $(function () {
         //如果没有选中节点则选中默认节点
         // openLastSelectedNode();
     }).on('select_node.jstree', function (node, selected) {
+        if (window.restoringCatalogSelection) return;
 
         if ($("#markdown-save").hasClass('change')) {
             if (confirm(window.editormdLocales[window.lang].contentUnsaved)) {

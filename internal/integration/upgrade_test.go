@@ -46,7 +46,7 @@ func TestReleaseUpgrade(t *testing.T) {
 		}
 	}
 	run("install", "")
-	for _, file := range []string{"static/js/markdown.js", "static/table-editor/dist/index.js", "views/blog/manage_edit.tpl", "lib/jieba/idf.utf8", "conf/lang/zh-cn.ini"} {
+	for _, file := range []string{"static/js/markdown.js", "static/editor.md/editormd.min.js", "static/bootstrap/js/bootstrap.min.js", "static/cherry/drawio-demo.js", "static/mergely/editor/editor.js", "static/table-editor/dist/index.js", "views/blog/manage_edit.tpl", "lib/jieba/idf.utf8", "conf/lang/zh-cn.ini"} {
 		want, err := os.ReadFile(filepath.Join("..", "..", file))
 		check(t, err)
 		got, err := os.ReadFile(filepath.Join(dir, file))
