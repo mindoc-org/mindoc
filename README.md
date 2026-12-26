@@ -46,6 +46,12 @@ MinDoc 的前身是 [SmartWiki](https://github.com/lifei6671/SmartWiki) 文档�
 从源码编译需要 Go 1.27.5 或更高版本，启用 `CGO` 并安装 C 和 C++ 编译器。
 > 注意: CentOS7上GLibC版本低，常规编译版本不能使用。需要自行源码编译,或使用使用musl编译版本。
 
+## 发布包
+
+[最新正式版](https://github.com/mindoc-org/mindoc/releases/latest)提供 Linux amd64、Linux musl amd64 和 Windows 32/64 位程序及 `SHA256SUMS`。升级前请先查看对应版本的 Release 说明。Docker 用户可从对应标签的干净源码执行 `docker compose build mindoc`，已有站点请保留自己的 Compose 配置及挂载。
+
+维护者更新根目录 `VERSION`（例如 `v2.3.0`）并编写 `docs/releases/<版本>.md`，通过 PR 核验打包、安装及升级清单。CI 通过并合入 `master` 后，在该提交创建并推送同名附注标签。GitHub Actions 的 Release 工作流会重新打包，验证安装后上传四个包和校验文件并发布正式版。
+
 ## 升级与资源迁移
 
 官方二进制包和 Docker 镜像内置静态资源、模板、语言包和分词词典。用户选择并下载目标版本后，首次启动会在接收请求前完成迁移。大站点请为索引重建预留维护时间和数据库事务日志空间。
@@ -65,7 +71,7 @@ echo "$backup"
 
 1. 停止旧实例和写入，备份数据库、原程序、`conf`、`static`、`views`、`lib`、`uploads` 和 `runtime`。不要让新旧实例同时写入。多实例应先启动一个新实例，确认迁移完成后再启动其余实例。
 2. 二进制部署只替换工作目录下的可执行文件，保留原文件名、配置和启动参数。Linux 解压后请检查可执行权限。正常启动即可，无需重新安装或手动运行 `reindex`。
-3. Docker Compose 部署将 `image` 改为目标版本并保留现有挂载。使用原 Compose 项目执行下列命令。使用本地镜像时跳过拉取。
+3. Docker Compose 部署保留原项目和挂载。使用镜像的站点将 `image` 改为目标版本并执行下列命令。使用本地镜像时跳过拉取。使用仓库构建示例的站点先从目标版本的干净源码构建镜像。
 
    ```sh
    docker compose pull mindoc

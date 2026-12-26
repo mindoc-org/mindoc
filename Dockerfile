@@ -1,6 +1,6 @@
 FROM golang:1.27.5-bookworm AS build
 
-ARG TAG=0.0.1
+ARG TAG
 
 # 编译-环境变量
 ENV GO111MODULE=on
@@ -14,7 +14,7 @@ ADD . /go/src/github.com/mindoc-org/mindoc
 WORKDIR /go/src/github.com/mindoc-org/mindoc
 
 # 编译并内置官方资源，运行时按文件合并到挂载目录
-RUN go build -mod=readonly -tags mindoc_release -o mindoc_linux_amd64 -ldflags "-w -s -X github.com/mindoc-org/mindoc/conf.VERSION=$TAG" .
+RUN TAG="${TAG:-$(cat VERSION)}" && go build -mod=readonly -tags mindoc_release -o mindoc_linux_amd64 -ldflags "-w -s -X github.com/mindoc-org/mindoc/conf.VERSION=$TAG" .
 
 # upgrade to the latest
 FROM ubuntu:latest

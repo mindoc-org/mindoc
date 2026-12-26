@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'VERSION'
+      - 'docs/releases/**'
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check version, release notes and stock resources
+        id: check
+        shell: bash
+        run: |
+          version=$(cat VERSION)
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test -s "docs/releases/$version.md"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF_NAME" = "$version"
+            git merge-base --is-ancestor HEAD origin/master
+          fi
+          python3 tools/asset-history.py
+          git diff --exit-code -- internal/upgrade/stock.json
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux_amd64
+            cc: gcc
+            cxx: g++
+            package: g++
+            arch: amd64
+          - target: linux_musl_amd64
+            cc: gcc
+            cxx: g++
+            package: g++
+            arch: amd64
+          - target: windows_amd64
+            cc: x86_64-w64-mingw32-gcc
+            cxx: x86_64-w64-mingw32-g++
+            package: g++-mingw-w64-x86-64
+            arch: amd64
+          - target: windows_386
+            cc: i686-w64-mingw32-gcc
+            cxx: i686-w64-mingw32-g++
+            package: g++-mingw-w64-i686
+            arch: '386'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Install Windows C and C++ cross compilers
+        if: startsWith(matrix.target, 'windows_')
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "$PACKAGE" p7zip-full
+      - name: Build with embedded resources and package
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+          CGO_ENABLED: '1'
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          export GOOS="${TARGET%%_*}"
+          name="mindoc_$TARGET"
+          binary="$name"
+          conf=github.com/mindoc-org/mindoc/conf
+          flags="-s -w -X $conf.VERSION=$VERSION -X $conf.BUILD_TIME=$(date -u +%FT%TZ) -X '$conf.GO_VERSION=$(go version)'"
+          if [[ "$GOOS" == windows ]]; then
+            binary+=".exe"
+            flags+=" -extldflags=-static"
+          elif [[ "$TARGET" == linux_musl_amd64 ]]; then
+            flags+=" -linkmode=external -extldflags=-static"
+          fi
+          if [[ "$TARGET" == linux_musl_amd64 ]]; then
+            # gojieba links C++ as well as C. Keep both toolchains on musl.
+            docker run --rm -v "$PWD:/src" -w /src -e CGO_ENABLED \
+              -e "FLAGS=$flags" -e "BINARY=$binary" \
+              golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa \
+              sh -ec 'apk add --no-cache build-base && go build -mod=readonly -tags mindoc_release -ldflags "$FLAGS" -o "$BINARY" .'
+            file "$binary" | grep -F 'statically linked'
+          else
+            go build -mod=readonly -tags mindoc_release -ldflags "$flags" -o "$binary" .
+          fi
+          go version -m "$binary" | grep -F "$conf.VERSION=$VERSION"
+          mkdir dist
+          if [[ "$GOOS" == windows ]]; then
+            7z a "dist/$name.7z" "$binary" LICENSE.md
+          else
+            zip "dist/$name.zip" "$binary" LICENSE.md
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  verify:
+    needs: package
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+          - os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-${{ matrix.platform }}_*
+          merge-multiple: true
+      - name: Install each archive in a fresh directory
+        shell: bash
+        env:
+          MINDOC_DB_ADAPTER: sqlite3
+          MINDOC_DB_DATABASE: ./database/mindoc.db
+        run: |
+          shopt -s nullglob
+          packages=(mindoc_*.zip mindoc_*.7z)
+          test "${#packages[@]}" = 2
+          for archive in "${packages[@]}"; do
+            name="${archive%.*}"
+            mkdir "$name"
+            if [[ "$archive" == *.zip ]]; then
+              unzip "$archive" -d "$name"
+              binary="$name"
+            else
+              7z x "$archive" "-o$name"
+              binary="$name.exe"
+            fi
+            (
+              cd "$name"
+              test -s LICENSE.md
+              "./$binary" install
+              test -s conf/app.conf
+              test -s database/mindoc.db
+              test -s static/js/markdown.js
+              test -s views/blog/manage_edit.tpl
+              test -s lib/jieba/jieba.dict.utf8
+            )
+          done
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Publish verified packages and SHA-256 checksums
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          files=(mindoc_linux_amd64.zip mindoc_linux_musl_amd64.zip mindoc_windows_386.7z mindoc_windows_amd64.7z)
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$VERSION" --verify-tag --latest --title "MinDoc $VERSION" \
+            --notes-file "../docs/releases/$VERSION.md" "${files[@]}" SHA256SUMS
