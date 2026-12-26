@@ -12,7 +12,6 @@ import (
 
 	"github.com/beego/beego/v2/client/orm"
 	"github.com/beego/beego/v2/core/logs"
-	"github.com/beego/beego/v2/server/web"
 	"github.com/mindoc-org/mindoc/conf"
 	"github.com/mindoc-org/mindoc/utils"
 	"github.com/mindoc-org/mindoc/utils/segmenter"
@@ -85,7 +84,7 @@ func (c *ContentReverseIndex) DeleteByContentTypeAndContentId(contentType, conte
 	}
 
 	o := orm.NewOrm()
-	_, err := o.QueryTable(c.TableNameWithPrefix()).Filter("content_type", contentType).Filter("content_id", contentId).Delete()
+	_, err := o.QueryTable(c).Filter("content_type", contentType).Filter("content_id", contentId).Delete()
 	return err
 }
 
@@ -126,15 +125,15 @@ func (c *ContentReverseIndex) FindByWords(words []string) ([]*ContentReverseInde
 	}
 
 	o := orm.NewOrm()
-	tableName := c.TableNameWithPrefix()
-	if !validTableName.MatchString(tableName) {
-		return nil, 0, errors.New("非法表名: " + tableName)
+	tableName, err := quotedTable(c.TableNameWithPrefix())
+	if err != nil {
+		return nil, 0, err
 	}
 
 	// 计算总文档数
 	totalDocsSql := "SELECT COUNT(*) FROM (SELECT DISTINCT content_type, content_id FROM " + tableName + ") AS t"
 	var totalDocs int
-	err := o.Raw(totalDocsSql).QueryRow(&totalDocs)
+	err = o.Raw(totalDocsSql).QueryRow(&totalDocs)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -280,101 +279,52 @@ func buildEmptyIndexRecord(contentType, contentId int) *ContentReverseIndex {
 	}
 }
 
-func BuildIndexForDocument(documentId int, content string) error {
-	if documentId <= 0 {
-		return errors.New("文档ID必须大于0")
-	}
-
-	index := NewContentReverseIndex()
-	err := index.DeleteByContentTypeAndContentId(1, documentId)
-	if err != nil {
-		logs.Error("删除文档倒排索引失败 ->", documentId, err)
-		return err
-	}
-
-	words := segmenter.Segment(content)
-	wordCountMap := make(map[string]int)
-	for _, word := range words {
-		if len(word) > 64 {
-			word = word[:64]
-		}
-		wordCountMap[word]++
-	}
-
-	indices := make([]*ContentReverseIndex, 0, len(wordCountMap))
-	if len(wordCountMap) == 0 {
-		indices = append(indices, buildEmptyIndexRecord(1, documentId))
-	}
-	for word, count := range wordCountMap {
-		id := generateIndexId(1, documentId, word)
-
-		indexItem := &ContentReverseIndex{
-			Id:          id,
-			Word:        word,
-			ContentType: 1,
-			ContentId:   documentId,
-			WordCount:   count,
-		}
-		indices = append(indices, indexItem)
-	}
-
-	if len(indices) > 0 {
-		err = index.BatchInsert(indices)
-		if err != nil {
-			return fmt.Errorf("批量插入文档倒排索引失败 -> %d %v", documentId, err)
-		}
-	}
-
-	return nil
+func BuildIndexForDocument(documentID int, content string) error {
+	return replaceIndex(1, documentID, content)
 }
 
-func BuildIndexForBlog(blogId int, content string) error {
-	if blogId <= 0 {
-		return errors.New("BlogID必须大于0")
-	}
+func BuildIndexForBlog(blogID int, content string) error {
+	return replaceIndex(2, blogID, content)
+}
 
-	index := NewContentReverseIndex()
-	err := index.DeleteByContentTypeAndContentId(2, blogId)
+func replaceIndex(kind, id int, content string) error {
+	if id <= 0 {
+		return errors.New("内容 ID 必须大于 0")
+	}
+	indices := indexWords(kind, id, content)
+	table, err := quotedTable(NewContentReverseIndex().TableNameWithPrefix())
 	if err != nil {
-		logs.Error("删除Blog倒排索引失败 ->", blogId, err)
 		return err
 	}
+	return withCommittedTx(orm.NewOrm(), func(tx orm.TxOrmer) error {
+		// Beego's batch Delete first selects IDs. Begin with a write so concurrent
+		// SQLite transactions don't both hold a read lock while trying to upgrade.
+		if _, err := tx.Raw("DELETE FROM "+table+" WHERE content_type=? AND content_id=?", kind, id).Exec(); err != nil {
+			return err
+		}
+		_, err := tx.InsertMulti(100, indices)
+		return err
+	})
+}
 
-	words := segmenter.Segment(content)
-	wordCountMap := make(map[string]int)
-	for _, word := range words {
+func indexWords(kind, id int, content string) []*ContentReverseIndex {
+	counts := make(map[string]int)
+	for _, word := range segmenter.Segment(content) {
 		if len(word) > 64 {
 			word = word[:64]
 		}
-		wordCountMap[word]++
+		counts[word]++
 	}
-
-	indices := make([]*ContentReverseIndex, 0, len(wordCountMap))
-	if len(wordCountMap) == 0 {
-		indices = append(indices, buildEmptyIndexRecord(2, blogId))
+	if len(counts) == 0 {
+		return []*ContentReverseIndex{buildEmptyIndexRecord(kind, id)}
 	}
-	for word, count := range wordCountMap {
-		id := generateIndexId(2, blogId, word)
-
-		indexItem := &ContentReverseIndex{
-			Id:          id,
-			Word:        word,
-			ContentType: 2,
-			ContentId:   blogId,
-			WordCount:   count,
-		}
-		indices = append(indices, indexItem)
+	indices := make([]*ContentReverseIndex, 0, len(counts))
+	for word, count := range counts {
+		indices = append(indices, &ContentReverseIndex{
+			Id: generateIndexId(kind, id, word), Word: word, ContentType: kind, ContentId: id, WordCount: count,
+		})
 	}
-
-	if len(indices) > 0 {
-		err = index.BatchInsert(indices)
-		if err != nil {
-			logs.Error("批量插入Blog倒排索引失败 ->", blogId, err)
-			return err
-		}
-	}
-
-	return nil
+	return indices
 }
 
 func CheckDocumentIndexed(documentId int) bool {
@@ -384,7 +334,7 @@ func CheckDocumentIndexed(documentId int) bool {
 
 	o := orm.NewOrm()
 	index := NewContentReverseIndex()
-	return o.QueryTable(index.TableNameWithPrefix()).Filter("content_type", 1).Filter("content_id", documentId).Exist()
+	return o.QueryTable(index).Filter("content_type", 1).Filter("content_id", documentId).Exist()
 }
 
 func CheckBlogIndexed(blogId int) bool {
@@ -394,17 +344,19 @@ func CheckBlogIndexed(blogId int) bool {
 
 	o := orm.NewOrm()
 	index := NewContentReverseIndex()
-	return o.QueryTable(index.TableNameWithPrefix()).Filter("content_type", 2).Filter("content_id", blogId).Exist()
+	return o.QueryTable(index).Filter("content_type", 2).Filter("content_id", blogId).Exist()
 }
 
 func GetUnindexedDocuments(limit int) ([]*Document, error) {
 	o := orm.NewOrm()
 	var documents []*Document
-	docTable := NewDocument().TableNameWithPrefix()
-	indexTable := NewContentReverseIndex().TableNameWithPrefix()
-
-	if !validTableName.MatchString(docTable) || !validTableName.MatchString(indexTable) {
-		return nil, errors.New("非法表名")
+	docTable, err := quotedTable(NewDocument().TableNameWithPrefix())
+	if err != nil {
+		return nil, err
+	}
+	indexTable, err := quotedTable(NewContentReverseIndex().TableNameWithPrefix())
+	if err != nil {
+		return nil, err
 	}
 
 	sql := "SELECT d.* FROM " + docTable + " d " +
@@ -418,18 +370,20 @@ func GetUnindexedDocuments(limit int) ([]*Document, error) {
 		return documents, err
 	}
 
-	_, err := o.Raw(sql).QueryRows(&documents)
+	_, err = o.Raw(sql).QueryRows(&documents)
 	return documents, err
 }
 
 func GetUnindexedBlogs(limit int) ([]*Blog, error) {
 	o := orm.NewOrm()
 	var blogs []*Blog
-	blogTable := NewBlog().TableNameWithPrefix()
-	indexTable := NewContentReverseIndex().TableNameWithPrefix()
-
-	if !validTableName.MatchString(blogTable) || !validTableName.MatchString(indexTable) {
-		return nil, errors.New("非法表名")
+	blogTable, err := quotedTable(NewBlog().TableNameWithPrefix())
+	if err != nil {
+		return nil, err
+	}
+	indexTable, err := quotedTable(NewContentReverseIndex().TableNameWithPrefix())
+	if err != nil {
+		return nil, err
 	}
 
 	sql := "SELECT b.* FROM " + blogTable + " b " +
@@ -443,8 +397,13 @@ func GetUnindexedBlogs(limit int) ([]*Blog, error) {
 		return blogs, err
 	}
 
-	_, err := o.Raw(sql).QueryRows(&blogs)
+	_, err = o.Raw(sql).QueryRows(&blogs)
 	return blogs, err
+}
+
+// 没有发布正文时只索引标题，草稿不能进入搜索结果。
+func publishedIndexText(title, release string) string {
+	return utils.StripTags(title + "\n" + release)
 }
 
 // InitializeMissingIndexes 初始化缺失的倒排索引
@@ -473,12 +432,7 @@ func InitializeMissingDocumentIndexes() {
 		for _, doc := range documents {
 			indexed := CheckDocumentIndexed(doc.DocumentId)
 			if !indexed {
-				content := doc.Release
-				if content == "" {
-					content = doc.Markdown
-				}
-				content = doc.DocumentName + "\n" + content
-				content = utils.StripTags(content)
+				content := publishedIndexText(doc.DocumentName, doc.Release)
 				err := BuildIndexForDocument(doc.DocumentId, content)
 				if err != nil {
 					logs.Error("构建文档倒排索引失败 ->", doc.DocumentId, err)
@@ -502,17 +456,15 @@ func InitializeMissingBlogIndexes() {
 		if len(blogs) == 0 {
 			break
 		}
+		if err := LoadLinkedReleases(blogs); err != nil {
+			logs.Error("获取关联文档失败 ->", err)
+			return
+		}
 
 		for _, blog := range blogs {
 			indexed := CheckBlogIndexed(blog.BlogId)
 			if !indexed {
-				content := blog.BlogRelease
-				if content == "" {
-					content = blog.BlogContent
-				}
-				content = blog.BlogTitle + "\n" + content
-				content = utils.StripTags(content)
-
+				content := publishedIndexText(blog.BlogTitle, blog.BlogRelease)
 				err := BuildIndexForBlog(blog.BlogId, content)
 				if err != nil {
 					logs.Error("构建Blog倒排索引失败 ->", blog.BlogId, err)
@@ -524,152 +476,109 @@ func InitializeMissingBlogIndexes() {
 	}
 }
 
-// validTableName 校验表名仅包含安全字符，防止 SQL 注入
-var validTableName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+// Match the quoted identifiers used by the ORM, including numeric prefixes
+// and case-sensitive PostgreSQL names. Reject SQL syntax before quoting.
+var validTableName = regexp.MustCompile(`^[\pL\pN_-]+$`)
 
-// RebuildAllIndexes 全量重建倒排索引（先清空再重建）。
-// 注意：MySQL/Postgres 使用 TRUNCATE，SQLite 使用 DELETE，若后续重建阶段发生错误，
-// 索引表将处于部分重建状态，此时搜索结果可能不完整。
-// 建议在业务低峰期执行，并在返回 error 时手动重新执行本命令。
-func RebuildAllIndexes() error {
-	logs.Info("开始全量重建倒排索引...")
-
-	// 清空倒排索引表
-	o := orm.NewOrm()
-	tableName := NewContentReverseIndex().TableNameWithPrefix()
-	if !validTableName.MatchString(tableName) {
-		err := errors.New("非法表名，拒绝执行: " + tableName)
-		logs.Error(err)
-		return err
+func quotedTable(name string) (string, error) {
+	if !validTableName.MatchString(name) {
+		return "", errors.New("非法表名")
 	}
-	err := clearReverseIndexTable(o, tableName)
-	if err != nil {
-		logs.Error("清空倒排索引表失败 ->", err)
-		return err
-	}
-	logs.Info("倒排索引表已清空")
-
-	// 重建文档索引
-	if err := rebuildDocumentIndexes(); err != nil {
-		logs.Error("文档索引重建失败，索引表处于部分重建状态，请重新执行 reindex ->", err)
-		return err
-	}
-	// 重建博客索引
-	if err := rebuildBlogIndexes(); err != nil {
-		logs.Error("博客索引重建失败，索引表处于部分重建状态，请重新执行 reindex ->", err)
-		return err
-	}
-
-	logs.Info("全量重建倒排索引完成")
-	return nil
+	return escape_name(name), nil
 }
 
-func clearReverseIndexTable(o orm.Ormer, tableName string) error {
-	dbadapter, _ := web.AppConfig.String("db_adapter")
-	if strings.EqualFold(dbadapter, "sqlite3") {
-		_, err := o.Raw("DELETE FROM " + tableName).Exec()
+// A unique migration row and the new index commit together. A failed startup
+// leaves the previous index intact and the next start retries the same work.
+const publishedSearchVersion int64 = 202612260001
+
+func MigratePublishedSearch(force bool) error {
+	db := orm.NewOrm()
+	check := func() (bool, error) {
+		var record Migration
+		err := db.QueryTable(NewMigration()).Filter("version", publishedSearchVersion).One(&record)
+		if err == orm.ErrNoRows {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	done, err := check()
+	if err != nil || done && !force {
 		return err
 	}
-	_, err := o.Raw("TRUNCATE TABLE " + tableName).Exec()
-	return err
-}
-
-func rebuildDocumentIndexes() error {
-	o := orm.NewOrm()
-	batchSize := 100
-	offset := 0
-	total := 0
-	failed := 0
-	var firstErr error
-
-	for {
-		var documents []*Document
-		_, err := o.QueryTable(NewDocument().TableNameWithPrefix()).
-			OrderBy("document_id").
-			Limit(batchSize, offset).
-			All(&documents)
+	if err := segmenter.Prepare(); err != nil {
+		return err
+	}
+	logs.Info("正在重建已发布内容搜索索引，迁移版本 %d", publishedSearchVersion)
+	err = withCommittedTx(db, func(tx orm.TxOrmer) error {
+		if !done {
+			_, err := tx.Insert(&Migration{Name: "published-search", Version: publishedSearchVersion, Status: "update"})
+			if err != nil {
+				return err
+			}
+		}
+		// TRUNCATE implicitly commits on MySQL.
+		table, err := quotedTable(NewContentReverseIndex().TableNameWithPrefix())
 		if err != nil {
-			logs.Error("查询文档失败 ->", err)
 			return err
 		}
-		if len(documents) == 0 {
-			break
+		if _, err := tx.Raw("DELETE FROM " + table).Exec(); err != nil {
+			return err
 		}
-
-		for _, doc := range documents {
-			content := doc.Release
-			if content == "" {
-				content = doc.Markdown
-			}
-			content = doc.DocumentName + "\n" + content
-			content = utils.StripTags(content)
-			if err := BuildIndexForDocument(doc.DocumentId, content); err != nil {
-				logs.Error("重建文档倒排索引失败 ->", doc.DocumentId, err)
-				failed++
-				if firstErr == nil {
-					firstErr = fmt.Errorf("document_id=%d: %w", doc.DocumentId, err)
-				}
-			} else {
-				total++
+		if err := rebuildDocumentIndexes(tx); err != nil {
+			return err
+		}
+		return rebuildBlogIndexes(tx)
+	})
+	if err != nil {
+		// Another instance can have committed the same unique migration first.
+		if !force {
+			if completed, checkErr := check(); checkErr == nil && completed {
+				return nil
 			}
 		}
-
-		offset += batchSize
-		logs.Info("已重建文档索引:", total, "失败:", failed)
+		return fmt.Errorf("搜索索引迁移 %d 未完成: %w", publishedSearchVersion, err)
 	}
-	logs.Info("文档索引重建完成, 成功:", total, "失败:", failed)
-	if failed > 0 {
-		return fmt.Errorf("文档索引重建存在 %d 条失败，首个错误: %w", failed, firstErr)
-	}
+	logs.Info("已发布内容搜索索引重建完成")
 	return nil
 }
 
-func rebuildBlogIndexes() error {
-	o := orm.NewOrm()
-	batchSize := 100
-	offset := 0
-	total := 0
-	failed := 0
-	var firstErr error
+func rebuildDocumentIndexes(tx orm.TxOrmer) error {
+	last := 0
+	for {
+		var docs []*Document
+		_, err := tx.QueryTable(NewDocument()).Filter("document_id__gt", last).OrderBy("document_id").Limit(100).
+			All(&docs, "document_id", "document_name", "release")
+		if err != nil || len(docs) == 0 {
+			return err
+		}
+		for _, doc := range docs {
+			indices := indexWords(1, doc.DocumentId, publishedIndexText(doc.DocumentName, doc.Release))
+			if _, err := tx.InsertMulti(100, indices); err != nil {
+				return fmt.Errorf("文档 %d: %w", doc.DocumentId, err)
+			}
+			last = doc.DocumentId
+		}
+	}
+}
 
+func rebuildBlogIndexes(tx orm.TxOrmer) error {
+	last := 0
 	for {
 		var blogs []*Blog
-		_, err := o.QueryTable(NewBlog().TableNameWithPrefix()).
-			OrderBy("blog_id").
-			Limit(batchSize, offset).
-			All(&blogs)
-		if err != nil {
-			logs.Error("查询博客失败 ->", err)
+		_, err := tx.QueryTable(NewBlog()).Filter("blog_id__gt", last).OrderBy("blog_id").Limit(100).
+			All(&blogs, "blog_id", "blog_title", "blog_release", "blog_type", "document_id")
+		if err != nil || len(blogs) == 0 {
 			return err
 		}
-		if len(blogs) == 0 {
-			break
+		if err := loadLinkedReleases(tx, blogs); err != nil {
+			return err
 		}
-
 		for _, blog := range blogs {
-			content := blog.BlogRelease
-			if content == "" {
-				content = blog.BlogContent
+			indices := indexWords(2, blog.BlogId, publishedIndexText(blog.BlogTitle, blog.BlogRelease))
+			if _, err := tx.InsertMulti(100, indices); err != nil {
+				return fmt.Errorf("文章 %d: %w", blog.BlogId, err)
 			}
-			content = blog.BlogTitle + "\n" + content
-			content = utils.StripTags(content)
-			if err := BuildIndexForBlog(blog.BlogId, content); err != nil {
-				logs.Error("重建Blog倒排索引失败 ->", blog.BlogId, err)
-				failed++
-				if firstErr == nil {
-					firstErr = fmt.Errorf("blog_id=%d: %w", blog.BlogId, err)
-				}
-			} else {
-				total++
-			}
+			last = blog.BlogId
 		}
-
-		offset += batchSize
-		logs.Info("已重建Blog索引:", total, "失败:", failed)
 	}
-	logs.Info("Blog索引重建完成, 成功:", total, "失败:", failed)
-	if failed > 0 {
-		return fmt.Errorf("博客索引重建存在 %d 条失败，首个错误: %w", failed, firstErr)
-	}
-	return nil
 }

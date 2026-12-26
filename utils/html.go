@@ -1,7 +1,7 @@
 package utils
 
 import (
-	"bytes"
+	"html"
 	"regexp"
 	"strings"
 
@@ -60,71 +60,104 @@ func AutoSummary(body string, l int) string {
 	return content
 }
 
-// 安全处理HTML文档，过滤危险标签和属性.
-func SafetyProcessor(html string) string {
+// SafetyProcessor 用于显示已有内容。解析失败时只能作为文本显示。
+func SafetyProcessor(input string) string {
+	output, err := FilterHTML(input)
+	if err != nil {
+		return html.EscapeString(input)
+	}
+	return output
+}
 
-	//安全过滤，移除危险标签和属性
-	if docQuery, err := goquery.NewDocumentFromReader(bytes.NewBufferString(html)); err == nil {
-		docQuery.Find("script").Remove()
-		docQuery.Find("form").Remove()
-		docQuery.Find("link").Remove()
-		docQuery.Find("applet").Remove()
-		docQuery.Find("frame").Remove()
-		docQuery.Find("meta").Remove()
-		if !conf.GetEnableIframe() {
-			docQuery.Find("iframe").Remove()
-		}
-		docQuery.Find("*").Each(func(i int, selection *goquery.Selection) {
+// FilterHTML 过滤待发布内容。调用方必须在成功后才能替换已发布版本。
+func FilterHTML(input string) (string, error) {
+	docQuery, err := filterFragment(input)
+	if err != nil {
+		return "", err
+	}
+	return renderArticle(docQuery)
+}
 
-			if href, ok := selection.Attr("href"); ok && strings.HasPrefix(href, "javascript:") {
-				selection.SetAttr("href", "#")
-			}
-			if src, ok := selection.Attr("src"); ok && strings.HasPrefix(src, "javascript:") {
-				selection.SetAttr("src", "#")
-			}
-
-			selection.RemoveAttr("onafterprint").
-				RemoveAttr("onbeforeprint").
-				RemoveAttr("onbeforeunload").
-				RemoveAttr("onload").
-				RemoveAttr("onclick").
-				RemoveAttr("onkeydown").
-				RemoveAttr("onkeypress").
-				RemoveAttr("onkeyup").
-				RemoveAttr("ondblclick").
-				RemoveAttr("onmousedown").
-				RemoveAttr("onmousemove").
-				RemoveAttr("onmouseout").
-				RemoveAttr("onmouseover").
-				RemoveAttr("onmouseup")
-		})
-
-		//处理外链
-		docQuery.Find("a").Each(func(i int, contentSelection *goquery.Selection) {
-			if src, ok := contentSelection.Attr("href"); ok {
-				if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
-					if conf.BaseUrl != "" && !strings.HasPrefix(src, conf.BaseUrl) {
-						contentSelection.SetAttr("target", "_blank")
-					}
-				}
-			}
-		})
-		//添加文档标签包裹
-		if selector := docQuery.Find("div.whole-article-wrap").First(); selector.Size() <= 0 {
-			docQuery.Find("body").Children().WrapAllHtml("<div class=\"whole-article-wrap\"></div>")
-		}
-		//解决文档内容缺少包裹标签的问题
-		if selector := docQuery.Find("div.markdown-article").First(); selector.Size() <= 0 {
-			if selector := docQuery.Find("div.markdown-toc").First(); selector.Size() > 0 {
-				docQuery.Find("div.markdown-toc").NextAll().WrapAllHtml("<div class=\"markdown-article\"></div>")
-			} else if selector := docQuery.Find("dir.toc").First(); selector.Size() > 0 {
-				docQuery.Find("dir.toc").NextAll().WrapAllHtml("<div class=\"markdown-article\"></div>")
-			}
-		}
-
-		if html, err := docQuery.Html(); err == nil {
-			return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(html), "<html><head></head><body>"), "</body></html>")
+// FilterEditorHTML 保留版本对比中的正文片段，不引入发布页的容器和外链属性。
+func FilterEditorHTML(input string) string {
+	doc, err := filterFragment(input)
+	if err == nil {
+		if body, err := doc.Find("body").Html(); err == nil {
+			return body
 		}
 	}
-	return html
+	return html.EscapeString(input)
+}
+
+func filterFragment(input string) (*goquery.Document, error) {
+	docQuery, err := goquery.NewDocumentFromReader(strings.NewReader(input))
+	if err != nil {
+		return nil, err
+	}
+	docQuery.Find("script").Remove()
+	docQuery.Find("form").Remove()
+	docQuery.Find("link").Remove()
+	docQuery.Find("applet").Remove()
+	docQuery.Find("frame").Remove()
+	docQuery.Find("meta").Remove()
+	if !conf.GetEnableIframe() {
+		docQuery.Find("iframe").Remove()
+	}
+	docQuery.Find("*").Each(func(i int, selection *goquery.Selection) {
+
+		if href, ok := selection.Attr("href"); ok && strings.HasPrefix(href, "javascript:") {
+			selection.SetAttr("href", "#")
+		}
+		if src, ok := selection.Attr("src"); ok && strings.HasPrefix(src, "javascript:") {
+			selection.SetAttr("src", "#")
+		}
+
+		selection.RemoveAttr("onafterprint").
+			RemoveAttr("onbeforeprint").
+			RemoveAttr("onbeforeunload").
+			RemoveAttr("onload").
+			RemoveAttr("onclick").
+			RemoveAttr("onkeydown").
+			RemoveAttr("onkeypress").
+			RemoveAttr("onkeyup").
+			RemoveAttr("ondblclick").
+			RemoveAttr("onmousedown").
+			RemoveAttr("onmousemove").
+			RemoveAttr("onmouseout").
+			RemoveAttr("onmouseover").
+			RemoveAttr("onmouseup")
+	})
+
+	return docQuery, nil
+}
+
+func renderArticle(docQuery *goquery.Document) (string, error) {
+	//处理外链
+	docQuery.Find("a").Each(func(i int, contentSelection *goquery.Selection) {
+		if src, ok := contentSelection.Attr("href"); ok {
+			if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
+				if conf.BaseUrl != "" && !strings.HasPrefix(src, conf.BaseUrl) {
+					contentSelection.SetAttr("target", "_blank")
+				}
+			}
+		}
+	})
+	//添加文档标签包裹
+	if selector := docQuery.Find("div.whole-article-wrap").First(); selector.Size() <= 0 {
+		docQuery.Find("body").Children().WrapAllHtml("<div class=\"whole-article-wrap\"></div>")
+	}
+	//解决文档内容缺少包裹标签的问题
+	if selector := docQuery.Find("div.markdown-article").First(); selector.Size() <= 0 {
+		if selector := docQuery.Find("div.markdown-toc").First(); selector.Size() > 0 {
+			docQuery.Find("div.markdown-toc").NextAll().WrapAllHtml("<div class=\"markdown-article\"></div>")
+		} else if selector := docQuery.Find("dir.toc").First(); selector.Size() > 0 {
+			docQuery.Find("dir.toc").NextAll().WrapAllHtml("<div class=\"markdown-article\"></div>")
+		}
+	}
+
+	output, err := docQuery.Html()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(output), "<html><head></head><body>"), "</body></html>"), nil
 }

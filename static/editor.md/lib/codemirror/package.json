@@ -13,20 +13,6 @@
   "directories": {
     "lib": "./lib"
   },
-  "scripts": {
-    "build": "rollup -c",
-    "watch": "rollup -w -c",
-    "prepare": "npm run-script build",
-    "test": "node ./test/run.js",
-    "lint": "bin/lint"
-  },
-  "devDependencies": {
-    "@rollup/plugin-buble": "^0.21.3",
-    "blint": "^1.1.0",
-    "node-static": "0.7.11",
-    "puppeteer": "^15.0.0",
-    "rollup": "^1.26.3"
-  },
   "bugs": "http://github.com/codemirror/CodeMirror/issues",
   "keywords": [
     "JavaScript",
@@ -37,11 +23,6 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/codemirror/CodeMirror.git"
-  },
-  "jspm": {
-    "directories": {},
-    "dependencies": {},
-    "devDependencies": {}
   },
   "dependencies": {}
 }

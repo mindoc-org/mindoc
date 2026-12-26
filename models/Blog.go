@@ -1,7 +1,6 @@
 package models
 
 import (
-	"bytes"
 	"fmt"
 	"strings"
 	"time"
@@ -9,10 +8,8 @@ import (
 	"github.com/PuerkitoBio/goquery"
 	"github.com/beego/beego/v2/client/orm"
 	"github.com/beego/beego/v2/core/logs"
-	"github.com/beego/beego/v2/server/web"
 	"github.com/mindoc-org/mindoc/cache"
 	"github.com/mindoc-org/mindoc/conf"
-	"github.com/mindoc-org/mindoc/utils"
 )
 
 // 博文表
@@ -57,7 +54,9 @@ type Blog struct {
 	Created    time.Time `orm:"column(create_time);type(datetime);auto_now_add;description(创建时间)" json:"create_time"`
 	CreateName string    `orm:"-" json:"create_name"`
 	//版本号
-	Version int64 `orm:"type(bigint);column(version);description(版本号)" json:"version"`
+	Version         int64 `orm:"type(bigint);column(version);description(版本号)" json:"version"`
+	DocumentVersion int64 `orm:"-" json:"document_version"`
+	MissingDocument bool  `orm:"-" json:"-"`
 	//附件列表
 	AttachList []*Attachment `orm:"-" json:"attach_list"`
 }
@@ -157,11 +156,13 @@ func (b *Blog) Link() (*Blog, error) {
 	//如果是链接文章，则需要从链接的项目中查找文章内容
 	if b.BlogType == 1 && b.DocumentId > 0 {
 		doc := NewDocument()
-		if err := o.QueryTable(doc.TableNameWithPrefix()).Filter("document_id", b.DocumentId).One(doc, "release", "markdown", "identify", "book_id"); err != nil {
+		if err := o.QueryTable(doc.TableNameWithPrefix()).Filter("document_id", b.DocumentId).One(doc, "release", "markdown", "identify", "book_id", "version"); err != nil {
+			b.BlogRelease, b.BlogContent = "", ""
 			logs.Error("查询文章链接对象时出错 -> ", err)
 		} else {
+			b.DocumentVersion = doc.Version
 			b.DocumentIdentify = doc.Identify
-			b.BlogRelease = doc.Release
+			b.BlogRelease = linkedBlogRelease(doc.Release)
 
 			//目前仅支持markdown文档进行链接
 			b.BlogContent = doc.Markdown
@@ -171,17 +172,6 @@ func (b *Blog) Link() (*Blog, error) {
 			} else {
 				b.BookIdentify = book.Identify
 				b.BookId = doc.BookId
-			}
-			//处理链接文档存在源文档修改时间的问题
-			if content, err := goquery.NewDocumentFromReader(bytes.NewBufferString(b.BlogRelease)); err == nil {
-				content.Find(".wiki-bottom").Remove()
-				if html, err := content.Html(); err == nil {
-					b.BlogRelease = html
-				} else {
-					logs.Error("处理文章失败 ->", err)
-				}
-			} else {
-				logs.Error("处理文章失败 ->", err)
 			}
 		}
 	}
@@ -218,8 +208,58 @@ func (b *Blog) IsExist(identify string) bool {
 	return o.QueryTable(b.TableNameWithPrefix()).Filter("blog_identify", identify).Exist()
 }
 
-// 保存文章
-func (b *Blog) Save(cols ...string) error {
+// 关联文章不公开来源项目的作者和编辑记录。无法安全分离页脚时仅保留标题。
+func linkedBlogRelease(release string) string {
+	if !strings.Contains(release, "wiki-bottom") {
+		return release
+	}
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(release))
+	if err != nil {
+		return ""
+	}
+	doc.Find(".wiki-bottom").Remove()
+	body, err := doc.Find("body").Html()
+	if err != nil {
+		return ""
+	}
+	return body
+}
+
+// LoadLinkedReleases 让搜索结果和重建索引使用同一份已发布正文。已删除的关联目标没有正文。
+func LoadLinkedReleases(blogs []*Blog) error {
+	return loadLinkedReleases(orm.NewOrm(), blogs)
+}
+
+func loadLinkedReleases(o orm.QueryExecutor, blogs []*Blog) error {
+	ids := make([]int, 0)
+	for _, b := range blogs {
+		if b.BlogType == 1 {
+			ids = append(ids, b.DocumentId)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var docs []*Document
+	if _, err := o.QueryTable(NewDocument()).Filter("document_id__in", ids).
+		All(&docs, "document_id", "release"); err != nil {
+		return err
+	}
+	releases := make(map[int]string, len(docs))
+	for _, doc := range docs {
+		releases[doc.DocumentId] = linkedBlogRelease(doc.Release)
+	}
+	for _, b := range blogs {
+		if b.BlogType == 1 {
+			release, exists := releases[b.DocumentId]
+			b.BlogRelease, b.MissingDocument = release, !exists
+		}
+	}
+	return nil
+}
+
+// SaveSettings 只更新设置，避免重新发布旧正文或覆盖并发保存的草稿。
+func (b *Blog) SaveSettings(detach bool) error {
 	o := orm.NewOrm()
 
 	if b.OrderIndex <= 0 {
@@ -232,15 +272,28 @@ func (b *Blog) Save(cols ...string) error {
 		}
 	}
 	var err error
-
-	b.Processor().Version = time.Now().Unix()
+	b.Version = max(b.Version+1, time.Now().Unix())
+	if b.BlogType == 1 {
+		if err := LoadLinkedReleases([]*Blog{b}); err != nil {
+			return err
+		}
+	}
 
 	if b.BlogId > 0 {
+		cols := []string{"blog_title", "blog_identify", "order_index", "blog_type", "document_id",
+			"blog_excerpt", "blog_status", "password", "modify_at", "modify_time", "version"}
+		if b.BlogType == 1 {
+			cols = append(cols, "blog_release")
+		} else if detach {
+			// 转为普通文章时保留当前关联文档的内容。
+			b.BlogRelease, err = processBlogHTML(b.BlogRelease)
+			if err != nil {
+				return err
+			}
+			cols = append(cols, "blog_content", "blog_release")
+		}
 		b.Modified = time.Now()
 		_, err = o.Update(b, cols...)
-		key := fmt.Sprintf("blog-id-%d", b.BlogId)
-		_ = cache.Delete(key)
-
 	} else {
 
 		b.Created = time.Now()
@@ -248,56 +301,87 @@ func (b *Blog) Save(cols ...string) error {
 	}
 
 	if err == nil && b.BlogId > 0 {
-		// 刷新倒排索引
-		go func(blogId int, blogTitle, blogRelease, blogContent string) {
-			content := blogRelease
-			if content == "" {
-				content = blogContent
-			}
-			content = blogTitle + "\n" + content
-			content = utils.StripTags(content)
-			if err := BuildIndexForBlog(blogId, content); err != nil {
-				logs.Error("构建Blog倒排索引失败 ->", blogId, err)
-			}
-		}(b.BlogId, b.BlogTitle, b.BlogRelease, b.BlogContent)
+		b.afterPublish()
 	}
-
 	return err
 }
 
-// 过滤文章的危险标签，处理文章外链以及图片.
-func (b *Blog) Processor() *Blog {
-
-	b.BlogRelease = utils.SafetyProcessor(b.BlogRelease)
-
-	//解析文档中非本站的链接，并设置为新窗口打开
-	if content, err := goquery.NewDocumentFromReader(bytes.NewBufferString(b.BlogRelease)); err == nil {
-
-		content.Find("a").Each(func(i int, contentSelection *goquery.Selection) {
-			if src, ok := contentSelection.Attr("href"); ok {
-				if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
-					//logs.Info(src,conf.BaseUrl,strings.HasPrefix(src,conf.BaseUrl))
-					if conf.BaseUrl != "" && !strings.HasPrefix(src, conf.BaseUrl) {
-						contentSelection.SetAttr("target", "_blank")
-						if html, err := content.Html(); err == nil {
-							b.BlogRelease = html
-						}
-					}
-				}
-
+// SaveContent 在同一事务中保存文章和关联文档。过滤失败时只保存草稿，不覆盖已发布的内容。
+func (b *Blog) SaveContent(markdown, raw string, linked *Document) (published bool, err error) {
+	release, filterErr := processBlogHTML(raw)
+	b.BlogContent = markdown
+	b.Modified = time.Now()
+	previous := b.Version
+	b.Version = max(previous+1, b.Modified.Unix())
+	values := orm.Params{"blog_content": markdown, "modify_at": b.ModifyAt, "modify_time": b.Modified, "version": b.Version}
+	if filterErr == nil {
+		b.BlogRelease = release
+		values["blog_release"] = release
+	}
+	err = withCommittedTx(orm.NewOrm(), func(tx orm.TxOrmer) error {
+		if linked != nil {
+			if b.BlogType != 1 || b.DocumentId != linked.DocumentId {
+				return orm.ErrNoRows
 			}
+			linked.Markdown, linked.Content = markdown, raw
+			linked.ModifyAt, linked.ModifyTime = b.ModifyAt, b.Modified
+			if filterErr == nil {
+				linked.Release = release
+				linked.PublishedMarkdown = markdown
+			}
+			if err := linked.SaveDraft(tx, filterErr == nil); err != nil {
+				return err
+			}
+			b.DocumentVersion = linked.Version
+		} else if b.BlogType == 1 {
+			return orm.ErrNoRows
+		}
+		q := tx.QueryTable(b).Filter("blog_id", b.BlogId).Filter("blog_type", b.BlogType)
+		return updateRevision(q, previous, values)
+	})
+	if err != nil {
+		return false, err
+	}
+	if filterErr != nil {
+		logs.Error("文章 %d 已保存草稿，发布失败: %v", b.BlogId, filterErr)
+		return false, nil
+	}
+	if linked != nil {
+		linked.afterPublication()
+		_ = cache.Delete(fmt.Sprintf("blog-id-%d", b.BlogId))
+	} else {
+		b.afterPublish()
+	}
+	return true, nil
+}
+
+func (b *Blog) afterPublish() {
+	_ = cache.Delete(fmt.Sprintf("blog-id-%d", b.BlogId))
+	// 刷新倒排索引
+	go func(blogId int, blogTitle, blogRelease string) {
+		content := publishedIndexText(blogTitle, blogRelease)
+		if err := BuildIndexForBlog(blogId, content); err != nil {
+			logs.Error("构建Blog倒排索引失败 ->", blogId, err)
+		}
+	}(b.BlogId, b.BlogTitle, b.BlogRelease)
+}
+
+func processBlogHTML(raw string) (string, error) {
+	filtered, content, err := parsePublication(raw)
+	if err != nil {
+		return "", err
+	}
+	// 保留已有外链文章的完整 HTML 输出，其他文章继续使用正文片段。
+	if conf.BaseUrl != "" {
+		external := content.Find("a").FilterFunction(func(_ int, link *goquery.Selection) bool {
+			href, _ := link.Attr("href")
+			return (strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://")) && !strings.HasPrefix(href, conf.BaseUrl)
 		})
-		//设置图片为CDN地址
-		if cdnimg, _ := web.AppConfig.String("cdnimg"); cdnimg != "" {
-			content.Find("img").Each(func(i int, contentSelection *goquery.Selection) {
-				if src, ok := contentSelection.Attr("src"); ok && strings.HasPrefix(src, "/uploads/") {
-					contentSelection.SetAttr("src", utils.JoinURI(cdnimg, src))
-				}
-			})
+		if external.Length() > 0 {
+			return content.Html()
 		}
 	}
-
-	return b
+	return filtered, nil
 }
 
 // 分页查询文章列表
@@ -317,7 +401,7 @@ func (b *Blog) FindToPager(pageIndex, pageSize int, memberId int, status string)
 	}
 
 	if status == "" {
-		query = query.Filter("blog_status__ne", "private")
+		query = listedBlogs(query)
 	}
 
 	_, err = query.OrderBy("-order_index", "-blog_id").Offset(offset).Limit(pageSize).All(&blogList)
@@ -363,6 +447,10 @@ func (b *Blog) Delete(blogId int) error {
 	return err
 }
 
+func listedBlogs(q orm.QuerySeter) orm.QuerySeter {
+	return q.Exclude("blog_status__in", []string{"private", "draft"})
+}
+
 // 查询下一篇文章
 func (b *Blog) QueryNext(blogId int) (*Blog, error) {
 	o := orm.NewOrm()
@@ -373,7 +461,7 @@ func (b *Blog) QueryNext(blogId int) (*Blog, error) {
 		return b, err
 	}
 
-	err := o.QueryTable(b.TableNameWithPrefix()).Filter("order_index__gte", blog.OrderIndex).Filter("blog_id__gt", blogId).OrderBy("order_index", "blog_id").One(blog)
+	err := listedBlogs(o.QueryTable(b.TableNameWithPrefix())).Filter("order_index__gte", blog.OrderIndex).Filter("blog_id__gt", blogId).OrderBy("order_index", "blog_id").One(blog)
 
 	if err != nil && err != orm.ErrNoRows {
 		logs.Error("查询文章时出错 ->", err)
@@ -391,7 +479,7 @@ func (b *Blog) QueryPrevious(blogId int) (*Blog, error) {
 		return b, err
 	}
 
-	err := o.QueryTable(b.TableNameWithPrefix()).Filter("order_index__lte", blog.OrderIndex).Filter("blog_id__lt", blogId).OrderBy("-order_index", "-blog_id").One(blog)
+	err := listedBlogs(o.QueryTable(b.TableNameWithPrefix())).Filter("order_index__lte", blog.OrderIndex).Filter("blog_id__lt", blogId).OrderBy("-order_index", "-blog_id").One(blog)
 
 	if err != nil && err != orm.ErrNoRows {
 		logs.Error("查询文章时出错 ->", err)

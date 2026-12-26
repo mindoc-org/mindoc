@@ -43,8 +43,54 @@ MinDoc 的前身是 [SmartWiki](https://github.com/lifei6671/SmartWiki) 文档�
 
 对于没有Golang使用经验的用户，可以从 [https://github.com/mindoc-org/mindoc/releases](https://github.com/mindoc-org/mindoc/releases) 这里下载编译完的程序。
 
-如果有Golang开发经验，建议通过编译安装，要求golang版本不小于1.23.0(需支持`CGO`、`go mod`和`import _ "time/tzdata"`)(推荐Go版本为1.23.x)。
+从源码编译需要 Go 1.27.5 或更高版本，启用 `CGO` 并安装 C 和 C++ 编译器。
 > 注意: CentOS7上GLibC版本低，常规编译版本不能使用。需要自行源码编译,或使用使用musl编译版本。
+
+## 升级与资源迁移
+
+官方二进制包和 Docker 镜像内置静态资源、模板、语言包和分词词典。用户选择并下载目标版本后，首次启动会在接收请求前完成迁移。大站点请为索引重建预留维护时间和数据库事务日志空间。
+
+### 升级已有站点
+
+**旧版 Docker 用户请先核对挂载。** 若容器使用 `/mindoc-sync-host`，请在重建前停机，从旧容器的 `/mindoc` 导出实际配置和数据。旧同步目录可能只有上一次启动时的副本。下面用名为 `mindoc` 的旧容器演示，宿主机使用全新备份目录。
+
+```sh
+docker stop mindoc
+backup=$(mktemp -d)
+docker cp mindoc:/mindoc/. "$backup/"
+echo "$backup"
+```
+
+核对配置中的数据库位置和最后修改时间。外部数据库需单独备份。将已核实的 `conf`、`static`、`views`、`uploads`、`runtime`、`database` 分别挂载到新容器的 `/mindoc/` 下，替换旧同步挂载。不要将整个备份目录挂到 `/mindoc`。保留旧容器和备份，直到升级验收完成。仅靠旧同步目录无法判断哪一份数据最新，新镜像检测到这种挂载会停止启动。
+
+1. 停止旧实例和写入，备份数据库、原程序、`conf`、`static`、`views`、`lib`、`uploads` 和 `runtime`。不要让新旧实例同时写入。多实例应先启动一个新实例，确认迁移完成后再启动其余实例。
+2. 二进制部署只替换工作目录下的可执行文件，保留原文件名、配置和启动参数。Linux 解压后请检查可执行权限。正常启动即可，无需重新安装或手动运行 `reindex`。
+3. Docker Compose 部署将 `image` 改为目标版本并保留现有挂载。使用原 Compose 项目执行下列命令。使用本地镜像时跳过拉取。
+
+   ```sh
+   docker compose pull mindoc
+   docker compose up -d mindoc
+   docker compose logs -f mindoc
+   ```
+
+   使用 `docker run` 时请先核对旧容器的所有卷，包括匿名卷，重建时继续挂载原来的数据库、配置、模板、静态资源、上传及运行目录。未挂载的数据需先从旧容器备份。不要执行 `down -v`。
+4. 检查启动日志和自定义资源提示，验证登录、搜索、编辑器公式和下载。使用外部 CDN 时同步更新受影响的资源并刷新缓存。
+
+### 自动迁移范围
+
+- Docker 启动时保留已有的 `conf/app.conf`。缺少该文件时，先从挂载目录的 `conf/app.conf.example` 创建配置，缺少模板时才使用镜像内置模板。使用非 root 用户或只读根文件系统时，请确保上述六个挂载目录对运行账号可写。
+- 数据库账号需要建表、加列和读写权限。启动时同步表结构，给文档新增可空的 `published_markdown`。已有草稿和已发布 HTML 保留。文档重新发布前，读者导出的 Markdown 使用已发布 HTML，编辑者仍可导出草稿。
+- 发布版按路径和内容校验官方文件，只更新已识别的旧版文件并补齐缺失项。保留现有 `conf/app.conf` 和自定义文件。同名文件有修改时，日志会提示将新版副本放入 `runtime/upgrade/incoming/`。请按差异合并，尤其注意自定义编辑器脚本和模板。符号链接目录需自行核对。
+- 旧版共享导出包 `uploads/books/<项目 ID>/book.zip` 会先复制到 `runtime/upgrade/legacy-exports/`，写入成功后再移除原文件。请勿将 `runtime` 映射为公开静态目录。其他上传文件、会话及自定义主题不受影响。文件缓存会使用独立的 `beego-sha256` 子目录。
+- 系统只在缺少对应版本记录时全量重建已发布内容的搜索索引。索引和 `migrations` 表中的完成记录在同一个事务内提交。正常重启不会再次全量重建。需要强制重建时，停服后执行 `./mindoc reindex` 或 `docker compose run --rm --no-deps mindoc reindex`。
+
+### 失败重试与回滚
+
+如果成员表为空而其他表仍有数据，Docker 启动和 `install` 会停止初始化，避免为已有站点创建默认管理员。请核对数据库连接、表前缀和备份完整性，恢复匹配的成员数据后重试。
+
+迁移失败时服务不会对外提供访问。根据日志修复权限、磁盘空间、词典或数据库问题后重新启动。索引事务会回滚，已完成的文件更新和表结构变更会保留，重试时继续检查。请勿删除整个缓存、会话或上传目录。部分旧版本在 Linux 创建的 `uploads`、`uploads/books` 或项目子目录缺少目录执行权限。若日志提示无法访问，先核对所有权，仅为运行服务的账号补齐对应目录的读取、遍历和必要的写入权限。
+
+回滚时停止新版，恢复原程序、配套资源与对应数据库备份，先保全升级后新增的数据。若保留新版数据库并恢复旧版写入，需在停机备份后将文档表的 `published_markdown` 置为 `NULL`，防止旧版更新正文后仍导出过时快照。再次升级前停服运行新版 `reindex`，并为文件缓存使用新目录。不要重新公开历史导出包。
 
 ## 常规编译
 ```bash
@@ -52,8 +98,8 @@ MinDoc 的前身是 [SmartWiki](https://github.com/lifei6671/SmartWiki) 文档�
 git clone https://github.com/mindoc-org/mindoc.git
 # go包安装
 go mod tidy -v
-# 编译(sqlite需要CGO支持)
-go build -ldflags "-w" -o mindoc main.go
+# 从干净的源码目录构建内置资源的发布版，SQLite 需要启用 CGO
+go build -tags mindoc_release -ldflags "-w" -o mindoc .
 # 数据库初始化(此步骤执行之前，需配置`conf/app.conf`)
 ./mindoc install
 # 执行
@@ -62,7 +108,9 @@ go build -ldflags "-w" -o mindoc main.go
 bee run
 ```
 
-## 旧版本运行 可更新部分数据库配置
+开发时不带 `mindoc_release` 标签的构建使用工作目录中的资源，由源码更新负责同步。发布前在包含历史标签的干净仓库执行 `python3 tools/asset-history.py` 并核对 `internal/upgrade/stock.json`。仅将官方原始文件纳入发布包。
+
+## 手动更新旧版数据库配置
 ```base
 ./mindoc update
 ```
@@ -71,7 +119,7 @@ MinDoc 如果使用MySQL储存数据，则编码必须是`utf8mb4_general_ci`。
 
 如果使用 `SQLite` 数据库，则直接在配置文件中配置数据库路径即可.
 
-如果conf目录下不存在 `app.conf` 请重命名 `app.conf.example` 为 `app.conf`。
+全新安装执行 `install` 时，如果没有 `conf/app.conf`，会从示例生成。使用外部数据库时请先配置连接信息。
 
 **默认程序会自动初始化一个超级管理员用户：admin 密码：123456 。请登录后重新设置密码。**
 
@@ -100,7 +148,7 @@ export GOOS=linux
 export CC=/usr/local/musl/bin/musl-gcc
 # 设置版本
 export TRAVIS_TAG=temp-musl-v`date +%y%m%d`
-go build -v -o mindoc_linux_musl_amd64 -ldflags="-linkmode external -extldflags '-static' -w -X 'github.com/mindoc-org/mindoc/conf.VERSION=$TRAVIS_TAG' -X 'github.com/mindoc-org/mindoc/conf.BUILD_TIME=`date`' -X 'github.com/mindoc-org/mindoc/conf.GO_VERSION=`go version`'"
+go build -tags mindoc_release -v -o mindoc_linux_musl_amd64 -ldflags="-linkmode external -extldflags '-static' -w -X 'github.com/mindoc-org/mindoc/conf.VERSION=$TRAVIS_TAG' -X 'github.com/mindoc-org/mindoc/conf.BUILD_TIME=`date`' -X 'github.com/mindoc-org/mindoc/conf.GO_VERSION=`go version`'"
 # 验证
 ./mindoc_linux_musl_amd64 version
 ```
@@ -133,33 +181,17 @@ mail_expired=30
 
 在启动镜像时需要提供如下的常用环境变量(全部支持的环境变量请参考: [`conf/app.conf.example`](https://github.com/mindoc-org/mindoc/blob/master/conf/app.conf.example))：
 ```ini
-DB_ADAPTER                  指定DB类型(默认为sqlite)
-MYSQL_PORT_3306_TCP_ADDR    MySQL地址
-MYSQL_PORT_3306_TCP_PORT    MySQL端口号
-MYSQL_INSTANCE_NAME         MySQL数据库名称
-MYSQL_USERNAME              MySQL账号
-MYSQL_PASSWORD              MySQL密码
-HTTP_PORT                   程序监听的端口号
-MINDOC_ENABLE_EXPORT        开启导出(默认为false)
+MINDOC_DB_ADAPTER           sqlite3、mysql 或 postgres
+MINDOC_DB_HOST              数据库主机
+MINDOC_DB_PORT              数据库端口
+MINDOC_DB_DATABASE          数据库名称或 SQLite 文件路径
+MINDOC_DB_USERNAME          数据库账号
+MINDOC_DB_PASSWORD          数据库密码
+MINDOC_PORT                 程序监听端口
+MINDOC_ENABLE_EXPORT        开启导出，默认 false
 ```
 
-#### 举个栗子-当前(公开)镜像(信息页面: https://cr.console.aliyun.com/images/cn-hangzhou/mindoc-org/mindoc/detail , 需要登录阿里云账号才可访问列表)
-##### Windows
-```bash
-set MINDOC=//d/mindoc
-docker run -it --name=mindoc --restart=always -v "%MINDOC%/conf":"/mindoc/conf" -p 8181:8181 -e MINDOC_ENABLE_EXPORT=true -d registry.cn-hangzhou.aliyuncs.com/mindoc-org/mindoc:v2.2-beta.2
-```
-
-##### Linux、Mac
-```bash
-export MINDOC=/home/ubuntu/mindoc-docker
-docker run -it --name=mindoc --restart=always -v "${MINDOC}/conf":"/mindoc/conf" -p 8181:8181 -e MINDOC_ENABLE_EXPORT=true -d registry.cn-hangzhou.aliyuncs.com/mindoc-org/mindoc:v2.2-beta.2
-```
-
-##### 举个栗子-更多环境变量示例(镜像已过期，仅供参考，请以当前镜像为准)
-```bash
-docker run -p 8181:8181 --name mindoc -e DB_ADAPTER=mysql -e MYSQL_PORT_3306_TCP_ADDR=10.xxx.xxx.xxx -e MYSQL_PORT_3306_TCP_PORT=3306 -e MYSQL_INSTANCE_NAME=mindoc -e MYSQL_USERNAME=root -e MYSQL_PASSWORD=123456 -e httpport=8181 -d daocloud.io/lifei6671/mindoc:latest
-```
+使用仓库中的 `docker-compose.yml` 时，将 `image` 改为目标版本。首次安装也请持久化全部六个目录。已有站点见上文的升级步骤。
 
 #### dockerfile内容参考
 - [无需代理直接加速各种 GitHub 资源拉取 | 国内镜像赋能 | 助力开发](https://blog.frytea.com/archives/504/)
@@ -168,7 +200,7 @@ docker run -p 8181:8181 --name mindoc -e DB_ADAPTER=mysql -e MYSQL_PORT_3306_TCP
 ### docker-compose 一键安装
 
 1. 修改配置文件
-    修改`docker-compose.yml`中的配置信息，主要修改`volumes`节点，将宿主机的两个目录映射到容器内。
+    修改`docker-compose.yml`中的配置信息，主要修改`volumes`节点，将现有数据目录映射到容器内。
     `environment`节点，配置自己的环境变量。
     
 2. 一键完成所有环境搭建

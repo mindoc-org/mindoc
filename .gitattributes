@@ -1,2 +1,5 @@
 *.js linguist-language=Go
 *.css linguist-language=Go
+start.sh text eol=lf
+build_*.sh text eol=lf
+tools/test-docker-upgrade.sh text eol=lf

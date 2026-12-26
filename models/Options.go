@@ -99,7 +99,7 @@ func (m *Option) Init() error {
 
 	o := orm.NewOrm()
 
-	if !o.QueryTable(m.TableNameWithPrefix()).Filter("option_name", "ENABLED_REGISTER").Exist() {
+	if !o.QueryTable(m).Filter("option_name", "ENABLED_REGISTER").Exist() {
 		option := NewOption()
 		option.OptionValue = "false"
 		option.OptionName = "ENABLED_REGISTER"
@@ -108,7 +108,7 @@ func (m *Option) Init() error {
 			return err
 		}
 	}
-	if !o.QueryTable(m.TableNameWithPrefix()).Filter("option_name", "ENABLE_DOCUMENT_HISTORY").Exist() {
+	if !o.QueryTable(m).Filter("option_name", "ENABLE_DOCUMENT_HISTORY").Exist() {
 		option := NewOption()
 		option.OptionValue = "true"
 		option.OptionName = "ENABLE_DOCUMENT_HISTORY"
@@ -117,7 +117,7 @@ func (m *Option) Init() error {
 			return err
 		}
 	}
-	if !o.QueryTable(m.TableNameWithPrefix()).Filter("option_name", "ENABLED_CAPTCHA").Exist() {
+	if !o.QueryTable(m).Filter("option_name", "ENABLED_CAPTCHA").Exist() {
 		option := NewOption()
 		option.OptionValue = "true"
 		option.OptionName = "ENABLED_CAPTCHA"
@@ -126,7 +126,7 @@ func (m *Option) Init() error {
 			return err
 		}
 	}
-	if !o.QueryTable(m.TableNameWithPrefix()).Filter("option_name", "ENABLE_ANONYMOUS").Exist() {
+	if !o.QueryTable(m).Filter("option_name", "ENABLE_ANONYMOUS").Exist() {
 		option := NewOption()
 		option.OptionValue = "false"
 		option.OptionName = "ENABLE_ANONYMOUS"
@@ -135,7 +135,7 @@ func (m *Option) Init() error {
 			return err
 		}
 	}
-	if !o.QueryTable(m.TableNameWithPrefix()).Filter("option_name", "SITE_NAME").Exist() {
+	if !o.QueryTable(m).Filter("option_name", "SITE_NAME").Exist() {
 		option := NewOption()
 		option.OptionValue = "MinDoc文档管理系统"
 		option.OptionName = "SITE_NAME"
@@ -144,7 +144,7 @@ func (m *Option) Init() error {
 			return err
 		}
 	}
-	if !o.QueryTable(m.TableNameWithPrefix()).Filter("option_name", "site_description").Exist() {
+	if !o.QueryTable(m).Filter("option_name", "site_description").Exist() {
 		option := NewOption()
 		option.OptionValue = "MinDoc 是一款针对IT团队开发的简单好用的文档管理系统，可以用来储存日常接口文档，数据库字典，手册说明等文档。内置项目管理，用户管理，权限管理等功能，支持Markdown和富文本两种编辑器，能够满足大部分中小团队的文档管理需求。"
 		option.OptionName = "site_description"
@@ -154,7 +154,7 @@ func (m *Option) Init() error {
 		}
 	}
 
-	if !o.QueryTable(m.TableNameWithPrefix()).Filter("option_name", "site_beian").Exist() {
+	if !o.QueryTable(m).Filter("option_name", "site_beian").Exist() {
 		option := NewOption()
 		option.OptionValue = ""
 		option.OptionName = "site_beian"
@@ -164,7 +164,7 @@ func (m *Option) Init() error {
 		}
 	}
 
-	if !o.QueryTable(m.TableNameWithPrefix()).Filter("option_name", "language").Exist() {
+	if !o.QueryTable(m).Filter("option_name", "language").Exist() {
 		option := NewOption()
 		option.OptionValue = "zh-cn"
 		option.OptionName = "language"
@@ -180,7 +180,7 @@ func (m *Option) Init() error {
 func (m *Option) Update() error {
 	o := orm.NewOrm()
 
-	if !o.QueryTable(m.TableNameWithPrefix()).Filter("option_name", "language").Exist() {
+	if !o.QueryTable(m).Filter("option_name", "language").Exist() {
 		option := NewOption()
 		option.OptionValue = "zh-cn"
 		option.OptionName = "language"

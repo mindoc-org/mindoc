@@ -91,6 +91,10 @@ func (m *DocumentHistory) Restore(historyId, docId, uid int) error {
 	if err != nil {
 		return err
 	}
+	release, _, err := parsePublication(m.Content)
+	if err != nil {
+		return err
+	}
 	history := NewDocumentHistory()
 	history.DocumentId = docId
 	history.Content = doc.Content
@@ -109,11 +113,15 @@ func (m *DocumentHistory) Restore(historyId, docId, uid int) error {
 	doc.DocumentName = m.DocumentName
 	doc.Content = m.Content
 	doc.Markdown = m.Markdown
-	doc.Release = m.Content
-	doc.Version = time.Now().Unix()
+	doc.PublishedMarkdown = m.Markdown
+	doc.Release = release
+	doc.Version = max(doc.Version+1, time.Now().Unix())
 	doc.IsOpen = m.IsOpen
 
 	_, err = o.Update(doc)
+	if err == nil {
+		doc.afterPublication()
+	}
 
 	return err
 }

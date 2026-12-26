@@ -1,12 +1,11 @@
 package commands
 
 import (
-	"errors"
+	"flag"
 	"fmt"
+	"log"
 	"os"
 	"time"
-
-	"flag"
 
 	"github.com/beego/beego/v2/client/orm"
 	"github.com/beego/beego/v2/core/logs"
@@ -17,20 +16,23 @@ import (
 	"github.com/mindoc-org/mindoc/utils"
 )
 
-//系统安装.
-func Install() {
-
-	fmt.Println("Initializing...")
-
-	err := orm.RunSyncdb("default", false, true)
-	if err == nil {
-		initialization()
-	} else {
-		panic(err.Error())
+func copyInitialConfig(src, dst string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
 	}
-	fmt.Println("Install Successfully!")
-	os.Exit(0)
-
+	file, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(dst)
+	}
+	return err
 }
 
 func Version() {
@@ -40,7 +42,7 @@ func Version() {
 	}
 }
 
-//修改用户密码
+// 修改用户密码
 func ModifyPassword() {
 	var account, password string
 
@@ -94,69 +96,98 @@ func ModifyPassword() {
 
 }
 
-//初始化数据
-func initialization() {
-
-	err := models.NewOption().Init()
+// 初始化数据
+func initialization(install bool) {
+	db := orm.NewOrm()
+	members, err := db.QueryTable(models.NewMember()).Count()
 	if err != nil {
-		panic(err.Error())
+		panic(err)
 	}
-
+	// Docker runs bootstrap on every start. A missing members table in a
+	// partial restore must never grant a default login to existing data.
+	if members == 0 {
+		for _, model := range siteModels() {
+			n, err := db.QueryTable(model).Count()
+			if err != nil {
+				log.Fatalf("检查已有数据失败 %T: %v", model, err)
+			}
+			if n != 0 {
+				log.Fatalf("成员表为空，但 %T 中仍有数据。已停止初始化，请核对数据库配置并恢复成员表。", model)
+			}
+		}
+		// Do not put a migration marker into an uninitialised database.
+		if !install {
+			log.Fatal("数据库为空，请核对数据库配置。新站点请先执行 install。")
+		}
+	}
+	if !install {
+		return
+	}
+	spaces, err := db.QueryTable(models.NewItemsets()).Count()
+	if err != nil {
+		panic(err)
+	}
 	lang, _ := web.AppConfig.String("default_lang")
-	err = i18n.SetMessage(lang, "conf/lang/"+lang+".ini")
-	if err != nil {
-		panic(fmt.Errorf("initialize locale error: %s", err))
+	if members == 0 || spaces == 0 {
+		if err := i18n.SetMessage(lang, conf.WorkingDir("conf", "lang", lang+".ini")); err != nil {
+			panic(fmt.Errorf("initialize locale error: %s", err))
+		}
 	}
 
-	member, err := models.NewMember().FindByFieldFirst("account", "admin")
-	if errors.Is(err, orm.ErrNoRows) {
-
-		// create admin user
-		logs.Info("creating admin user")
-		member.Account = "admin"
-		member.Avatar = conf.URLForWithCdnImage("/static/images/headimgurl.jpg")
-		member.Password = "123456"
-		member.AuthMethod = "local"
-		member.Role = conf.MemberSuperRole
-		member.Email = "admin@iminho.me"
-
-		if err := member.Add(); err != nil {
-			panic("Member.Add => " + err.Error())
-		}
-
-		// create demo book
-		logs.Info("creating demo book")
-		book := models.NewBook()
-
-		book.MemberId = member.MemberId
-		book.BookName = i18n.Tr(lang, "init.default_proj_name") //"MinDoc演示项目"
-		book.Status = 0
-		book.ItemId = 1
-		book.Description = i18n.Tr(lang, "init.default_proj_desc") //"这是一个MinDoc演示项目，该项目是由系统初始化时自动创建。"
-		book.CommentCount = 0
-		book.PrivatelyOwned = 0
-		book.CommentStatus = "closed"
-		book.Identify = "mindoc"
-		book.DocCount = 0
-		book.CommentCount = 0
-		book.Version = time.Now().Unix()
-		book.Cover = conf.GetDefaultCover()
-		book.Editor = "markdown"
-		book.Theme = "default"
-
-		if err := book.Insert(lang); err != nil {
-			panic("初始化项目失败 -> " + err.Error())
-		}
-	} else if err != nil {
-		panic(fmt.Errorf("occur errors when initialize: %s", err))
+	if members == 0 {
+		createInitialAdmin(lang)
 	}
-
-	if !models.NewItemsets().Exist(1) {
+	if err := models.NewOption().Init(); err != nil {
+		panic(err)
+	}
+	if spaces == 0 {
 		item := models.NewItemsets()
-		item.ItemName = i18n.Tr(lang, "init.default_proj_space") //"默认项目空间"
+		item.ItemName = i18n.Tr(lang, "init.default_proj_space")
 		item.MemberId = 1
 		if err := item.Save(); err != nil {
 			panic("初始化项目空间失败 -> " + err.Error())
 		}
 	}
+}
+
+func createInitialAdmin(lang string) {
+	member := models.NewMember()
+
+	// create admin user
+	logs.Info("creating admin user")
+	member.Account = "admin"
+	member.Avatar = conf.URLForWithCdnImage("/static/images/headimgurl.jpg")
+	member.Password = "123456"
+	member.AuthMethod = "local"
+	member.Role = conf.MemberSuperRole
+	member.Email = "admin@iminho.me"
+
+	if err := member.Add(); err != nil {
+		panic("Member.Add => " + err.Error())
+	}
+
+	// create demo book
+	logs.Info("creating demo book")
+	book := models.NewBook()
+
+	book.MemberId = member.MemberId
+	book.BookName = i18n.Tr(lang, "init.default_proj_name") //"MinDoc演示项目"
+	book.Status = 0
+	book.ItemId = 1
+	book.Description = i18n.Tr(lang, "init.default_proj_desc") //"这是一个MinDoc演示项目，该项目是由系统初始化时自动创建。"
+	book.CommentCount = 0
+	book.PrivatelyOwned = 0
+	book.CommentStatus = "closed"
+	book.Identify = "mindoc"
+	book.DocCount = 0
+	book.CommentCount = 0
+	book.Version = time.Now().Unix()
+	book.Cover = conf.GetDefaultCover()
+	book.Editor = "markdown"
+	book.Theme = "default"
+
+	if err := book.Insert(lang); err != nil {
+		panic("初始化项目失败 -> " + err.Error())
+	}
+
 }

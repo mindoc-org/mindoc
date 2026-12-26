@@ -1,8 +1,6 @@
 $(function () {
-    editormd.katexURL = {
-        js  : window.katex.js,
-        css : window.katex.css
-    };
+    // 首次预览可能触发多次，复用页面加载的 KaTeX，避免对已渲染的公式再次排版。
+    editormd.kaTeXLoaded = !!window.katex && typeof window.katex.render === "function";
     var htmlDecodeList = ["style","script","title","onmouseover","onmouseout","style"];
     if (!window.IS_ENABLE_IFRAME) {
         htmlDecodeList.unshift("iframe");
@@ -28,10 +26,11 @@ $(function () {
         highlightStyle: window.highlightStyle ? window.highlightStyle : "github",
         tocStartLevel: 1,
         tocm: true,
-        tex:true,
+        tex: editormd.kaTeXLoaded,
         saveHTMLToTextarea: true,
 
         onload: function() {
+            this.cm.on("change", function () { resetEditorChanged(true); });
             this.hideToolbar();
             var keyMap = {
                 "Ctrl-S": function(cm) {
@@ -60,9 +59,6 @@ $(function () {
                     }
                 }
             });
-        },
-        onchange: function () {
-            resetEditorChanged(true);
         }
     });
     /**
@@ -106,6 +102,7 @@ $(function () {
      * @param $is_cover
      */
     function saveBlog($is_cover) {
+        var index;
         var content = window.editor.getMarkdown();
         var html = window.editor.getPreviewedHTML();
 
@@ -114,15 +111,20 @@ $(function () {
                 index = layer.load(1, { shade: [0.1, '#fff'] });
             },
             url: window.editURL,
-            data: { "blogId": window.blogId,"content": content,"htmlContent": html, "cover": $is_cover ? "yes" : "no","version" : window.blogVersion},
+            data: { "blogId": window.blogId,"content": content,"htmlContent": html, "cover": $is_cover ? "yes" : "no","version" : window.blogVersion, "documentVersion": window.documentVersion},
             type: "post",
             timeout : 30000,
             dataType: "json",
             success: function ($res) {
                 layer.close(index);
                 if ($res.errcode === 0) {
-                    resetEditorChanged(false);
+                    resetEditorChanged(window.editor.getMarkdown() !== content);
                     window.blogVersion = $res.data.version;
+                    window.documentVersion = $res.data.document_version;
+                } else if ($res.errcode === 6012) {
+                    window.blogVersion = $res.data.version;
+                    window.documentVersion = $res.data.document_version;
+                    layer.msg($res.message);
                 } else if($res.errcode === 6005) {
                     var confirmIndex = layer.confirm('文档已被其他人修改确定覆盖已存在的文档吗？', {
                         btn: ['确定', '取消'] // 按钮
@@ -131,7 +133,7 @@ $(function () {
                         saveBlog(true);
                     });
                 } else {
-                    layer.msg(res.message);
+                    layer.msg($res.message);
                 }
             },
             error : function (XMLHttpRequest, textStatus, errorThrown) {
@@ -145,12 +147,11 @@ $(function () {
      * @param $is_change
      */
     function resetEditorChanged($is_change) {
-        if ($is_change && !window.isLoad) {
+        if ($is_change) {
             $("#markdown-save").removeClass('disabled').addClass('change');
         } else {
             $("#markdown-save").removeClass('change').addClass('disabled');
         }
-        window.isLoad = false;
     }
     /**
      * 打开文档模板
@@ -159,7 +160,6 @@ $(function () {
         var $this = $(this).attr("data-type");
         var body = $("#template-" + $this).html();
         if (body) {
-            window.isLoad = true;
             window.editor.clear();
             window.editor.insertValue(body);
             window.editor.setCursor({ line: 0, ch: 0 });

@@ -31,6 +31,7 @@ database/mindoc.db
 .vscode
 /conf/app.conf
 /vendor
+node_modules/
 /runtime
 /uploads/*.*
 !/uploads/.gitkeep

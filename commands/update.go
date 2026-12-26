@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 
-	"github.com/beego/beego/v2/client/orm"
 	"github.com/beego/beego/v2/core/logs"
 	"github.com/mindoc-org/mindoc/conf"
 )
@@ -52,14 +51,7 @@ func CheckUpdate() {
 
 func Update() {
 	fmt.Println("Update...")
-	RegisterDataBase()
-	RegisterModel()
-	err := orm.RunSyncdb("default", false, true)
-	if err == nil {
-		UpdateInitialization()
-	} else {
-		panic(err.Error())
-	}
+	UpdateInitialization()
 	fmt.Println("Update Successfully!")
 	os.Exit(0)
 }

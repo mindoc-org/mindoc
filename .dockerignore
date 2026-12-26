@@ -1,0 +1,11 @@
+.git
+.github
+**/node_modules
+runtime
+database
+uploads
+conf/app.conf
+*.exe
+mindoc
+mindoc_linux_*
+tools

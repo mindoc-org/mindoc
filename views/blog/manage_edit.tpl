@@ -8,7 +8,6 @@
     <title>{{i18n .Lang "blog.edit_title"}} - Powered by MinDoc</title>
     <script type="text/javascript">
         window.baseUrl = "{{.BaseUrl}}";
-        window.katex = { js: "{{cdnjs "/static/katex/katex"}}",css: "{{cdncss "/static/katex/katex"}}"};
         window.editormdLib = "{{cdnjs "/static/editor.md/lib/"}}";
         window.editor = null;
         window.editURL = "{{urlfor "BlogController.ManageEdit" "blogId" .Model.BlogId}}";
@@ -16,6 +15,7 @@
         window.fileUploadURL = "";
         window.blogId = {{.Model.BlogId}};
         window.blogVersion = {{.Model.Version}};
+        window.documentVersion = {{.Model.DocumentVersion}};
         window.removeAttachURL = "{{urlfor "BlogController.RemoveAttachment" ":id" .Model.BlogId}}";
         window.highlightStyle = "{{.HighlightStyle}}";
         window.lang = {{i18n $.Lang "common.js_lang"}};
@@ -25,6 +25,9 @@
     <link href="{{cdncss "/static/font-awesome/css/font-awesome.min.css"}}" rel="stylesheet">
     <link href="{{cdncss "/static/jstree/3.3.4/themes/default/style.min.css"}}" rel="stylesheet">
     <link href="{{cdncss "/static/editor.md/css/editormd.css" "version"}}" rel="stylesheet">
+    <link href="{{cdncss "/static/katex/katex.min.css"}}" rel="stylesheet">
+    <script defer src="{{cdnjs "/static/katex/katex.min.js"}}"></script>
+    <script defer src="{{cdnjs "/static/katex/contrib/auto-render.min.js"}}"></script>
 
     <link href="{{cdncss "/static/css/jstree.css"}}" rel="stylesheet">
     <link href="{{cdncss "/static/webuploader/webuploader.css"}}" rel="stylesheet">
@@ -92,7 +95,7 @@
     <div class="manual-body">
         <div class="manual-editor-container" id="manualEditorContainer" style="min-width: 920px;left: 0;">
             <div class="manual-editormd">
-                <div id="docEditor" class="manual-editormd-active"><textarea style="display: none">{{str2html .Model.BlogContent}}</textarea> </div>
+                <div id="docEditor" class="manual-editormd-active"><textarea style="display: none">{{.Model.BlogContent}}</textarea> </div>
             </div>
             <div class="manual-editor-status">
                 <div id="attachInfo" class="item">0 {{i18n .Lang "doc.attachments"}}</div>

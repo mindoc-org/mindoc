@@ -169,10 +169,21 @@ func Zip(source, target string) error {
 //}
 
 func Compress(dst string, src string) (err error) {
-	d, _ := os.Create(dst)
-	defer d.Close()
+	d, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := d.Close(); err == nil {
+			err = closeErr
+		}
+	}()
 	w := zip.NewWriter(d)
-	defer w.Close()
+	defer func() {
+		if closeErr := w.Close(); err == nil {
+			err = closeErr
+		}
+	}()
 
 	src = strings.Replace(src, "\\", "/", -1)
 	f, err := os.Open(src)
@@ -193,6 +204,7 @@ func Compress(dst string, src string) (err error) {
 }
 
 func compress(file *os.File, prefix string, zw *zip.Writer) error {
+	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
 		return err
@@ -231,7 +243,6 @@ func compress(file *os.File, prefix string, zw *zip.Writer) error {
 			return err
 		}
 		_, err = io.Copy(writer, file)
-		file.Close()
 		if err != nil {
 			return err
 		}

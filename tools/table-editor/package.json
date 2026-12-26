@@ -1,0 +1,22 @@
+{
+  "name": "mindoc-table-editor",
+  "private": true,
+  "version": "0.0.0",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "build": "npm run build:release",
+    "build:release": "webpack --mode production",
+    "build:debug": "webpack --mode development",
+    "test": "node --test editor.test.cjs blog.test.cjs"
+  },
+  "dependencies": {
+    "@susisu/mte-kernel": "1.0.0"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1",
+    "webpack": "5.114.4",
+    "webpack-cli": "8.0.0"
+  }
+}

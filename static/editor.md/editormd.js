@@ -2593,11 +2593,25 @@
          */
 
         getPreviewedHTML : function() {
-            if (!this.settings.watch)
+            // 保存时立即完成尚未执行的预览，不改变用户的预览开关。
+            var watching = this.settings.watch;
+            if (timer || !watching)
             {
-                alert("Error: settings.watch == false");
-
-                return false;
+                clearTimeout(timer);
+                clearTimeout(flowchartTimer);
+                timer = 0;
+                this.settings.watch = true;
+                try {
+                    this.save();
+                } finally {
+                    this.settings.watch = watching;
+                    timer = null;
+                }
+            }
+            if (flowchartTimer) {
+                clearTimeout(flowchartTimer);
+                this.flowChartAndSequenceDiagramRender();
+                flowchartTimer = null;
             }
 
             return this.previewContainer.html();

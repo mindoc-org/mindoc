@@ -2,6 +2,32 @@
  * Created by lifei6671 on 2017/4/29 0029.
  */
 
+// Custom templates from older releases supply asset paths instead of script tags.
+// Let the same ready handlers initialise both editors once the local renderer loads.
+(function (paths) {
+    if (paths && typeof paths.js === 'string' && typeof paths.render !== 'function') {
+        if (paths.css) {
+            $('<link rel="stylesheet">').attr('href', paths.css + '.min.css').appendTo('head');
+        }
+        $.holdReady(true);
+        var script = document.createElement('script');
+        script.src = paths.js + '.min.js';
+        script.onload = script.onerror = function () { $.holdReady(false); };
+        document.head.appendChild(script);
+    }
+    $(function () {
+        if (!window.editormd || !window.katex || typeof window.katex.render !== 'function') return;
+        editormd.kaTeXLoaded = true;
+        // Custom markdown.js from before the migration reads these paths at startup.
+        var src = $('script[src*="/katex/katex.min.js"]').attr('src');
+        if (src) {
+            window.katex.js = src.replace(/\.min\.js.*$/, '');
+            window.katex.css = ($('link[href*="/katex/katex.min.css"]').attr('href') || '').replace(/\.min\.css.*$/, '');
+            window.katex.jsauto = src.replace(/katex\.min\.js.*$/, 'contrib/auto-render.min');
+        }
+    });
+})(window.katex);
+
 /**
  * 打开最后选中的节点
  */
@@ -308,11 +334,16 @@ $("[data-toggle='tooltip']").hover(function () {
     } else if (direction === "left") {
         tips = 4;
     }
-    index = layer.tips(title, this, {
+    var tip = layer.tips(title, this, {
         tips: tips
     });
+    $(this).data("tipIndex", tip);
 }, function () {
-    layer.close(index);
+    var tip = $(this).data("tipIndex");
+    if (tip !== undefined) {
+        layer.close(tip);
+        $(this).removeData("tipIndex");
+    }
 });
 //弹出创建文档的遮罩层
 $("#btnAddDocument").on("click", function () {

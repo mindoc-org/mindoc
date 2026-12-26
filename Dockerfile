@@ -1,4 +1,4 @@
-FROM golang:bookworm AS build
+FROM golang:1.27.5-bookworm AS build
 
 ARG TAG=0.0.1
 
@@ -13,22 +13,8 @@ ENV GOOS=linux
 ADD . /go/src/github.com/mindoc-org/mindoc
 WORKDIR /go/src/github.com/mindoc-org/mindoc
 
-# 编译
-RUN go env
-RUN go mod tidy -v
-RUN go build -v -o mindoc_linux_amd64 -ldflags "-w -s -X 'main.VERSION=$TAG' -X 'main.BUILD_TIME=`date`' -X 'main.GO_VERSION=`go version`'"
-RUN cp conf/app.conf.example conf/app.conf
-# 清理不需要的文件
-RUN rm appveyor.yml docker-compose.yml Dockerfile .travis.yml .gitattributes .gitignore go.mod go.sum main.go README.md simsun.ttc start.sh conf/*.go
-RUN rm -rf cache commands controllers converter .git .github graphics mail models routers utils
-
-# 测试编译的mindoc是否ok
-RUN ./mindoc_linux_amd64 version
-
-# 必要的文件复制
-ADD simsun.ttc /usr/share/fonts/win/
-ADD start.sh /go/src/github.com/mindoc-org/mindoc
-
+# 编译并内置官方资源，运行时按文件合并到挂载目录
+RUN go build -mod=readonly -tags mindoc_release -o mindoc_linux_amd64 -ldflags "-w -s -X github.com/mindoc-org/mindoc/conf.VERSION=$TAG" .
 
 # upgrade to the latest
 FROM ubuntu:latest
@@ -39,17 +25,11 @@ SHELL ["/bin/bash", "-c"]
 WORKDIR /mindoc
 
 # 文件复制
-COPY --from=build /usr/share/fonts/win/simsun.ttc /usr/share/fonts/win/
+COPY --from=build /go/src/github.com/mindoc-org/mindoc/simsun.ttc /usr/share/fonts/win/
 COPY --from=build /go/src/github.com/mindoc-org/mindoc/mindoc_linux_amd64 /mindoc/
 COPY --from=build /go/src/github.com/mindoc-org/mindoc/start.sh /mindoc/
+COPY --from=build /go/src/github.com/mindoc-org/mindoc/conf/app.conf.example /mindoc/__default_assets__/conf/app.conf.example
 COPY --from=build /go/src/github.com/mindoc-org/mindoc/LICENSE.md /mindoc/
-# 文件夹复制
-COPY --from=build /go/src/github.com/mindoc-org/mindoc/lib /mindoc/lib
-COPY --from=build /go/src/github.com/mindoc-org/mindoc/conf /mindoc/__default_assets__/conf
-COPY --from=build /go/src/github.com/mindoc-org/mindoc/static /mindoc/__default_assets__/static
-COPY --from=build /go/src/github.com/mindoc-org/mindoc/views /mindoc/__default_assets__/views
-COPY --from=build /go/src/github.com/mindoc-org/mindoc/uploads /mindoc/__default_assets__/uploads
-
 RUN chmod a+r /usr/share/fonts/win/simsun.ttc
 
 RUN sed -i "s/archive.ubuntu.com/mirrors.aliyun.com/g" /etc/apt/sources.list /etc/apt/sources.list.d/*
@@ -95,6 +75,10 @@ ENV PATH="/opt/calibre:$PATH" \
 
 # 测试 calibre 是否可正常使用
 RUN ebook-convert --version
+
+# 根文件系统只读或以非 root 身份运行时，启动前就需要这些非挂载资源。
+COPY --from=build /go/src/github.com/mindoc-org/mindoc/lib/jieba /mindoc/lib/jieba
+COPY --from=build /go/src/github.com/mindoc-org/mindoc/lib/time/zoneinfo.zip /mindoc/lib/time/zoneinfo.zip
 
 # refer: https://docs.docker.com/engine/reference/builder/#volume
 VOLUME ["/mindoc/conf","/mindoc/static","/mindoc/views","/mindoc/uploads","/mindoc/runtime","/mindoc/database"]

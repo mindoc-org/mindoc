@@ -534,6 +534,7 @@ func (book *Book) ThoroughDeleteBook(id int) error {
 	}
 
 	//删除导出缓存
+	(&Document{BookId: id}).invalidateExports()
 	if err := os.RemoveAll(filepath.Join(conf.GetExportOutputPath(), strconv.Itoa(id))); err != nil {
 		logs.Error("删除项目缓存失败 ->", err)
 	}
@@ -679,12 +680,11 @@ func (book *Book) ReleaseContent(bookId int, lang string) {
 				for _, item := range docs {
 					item.BookId = bookId
 					item.Lang = lang
-					_ = item.ReleaseContent()
+					if err := item.ReleaseContent(); err != nil {
+						logs.Error("项目 %d 文档 %d 发布失败: %v", bookId, item.DocumentId, err)
+					}
 				}
 
-				//当文档发布后，需要删除已缓存的转换项目
-				outputPath := filepath.Join(conf.GetExportOutputPath(), strconv.Itoa(bookId))
-				_ = os.RemoveAll(outputPath)
 			}
 		}()
 	})
@@ -694,9 +694,9 @@ func (book *Book) ReleaseContent(bookId int, lang string) {
 func (book *Book) ResetDocumentNumber(bookId int) {
 	o := orm.NewOrm()
 
-	totalCount, err := o.QueryTable(NewDocument().TableNameWithPrefix()).Filter("book_id", bookId).Count()
+	totalCount, err := o.QueryTable(NewDocument()).Filter("book_id", bookId).Count()
 	if err == nil {
-		_, err = o.Raw("UPDATE md_books SET doc_count = ? WHERE book_id = ?", int(totalCount), bookId).Exec()
+		_, err = o.QueryTable(book).Filter("book_id", bookId).Update(orm.Params{"doc_count": int(totalCount)})
 		if err != nil {
 			logs.Error("重置文档数量失败 =>", bookId, err)
 		}

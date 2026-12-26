@@ -50,6 +50,18 @@ func NewDocumentSearchResult() *DocumentSearchResult {
 	return &DocumentSearchResult{}
 }
 
+// SQL 搜索必须在匹配、计数和分页前排除关联文档的系统页脚。
+// 只匹配历版发布程序追加的完整标签，避免截断正文中的普通 wiki-bottom 字样。
+func blogSearchBodySQL() string {
+	fn := "INSTR"
+	if strings.EqualFold(web.AppConfig.DefaultString("db_adapter", ""), "postgres") {
+		fn = "STRPOS"
+	}
+	pos := fn + "(linked.release, '" + documentFooterStart + "')"
+	return "CASE WHEN blog.blog_type = 0 THEN blog.blog_release WHEN " + pos +
+		" > 0 THEN SUBSTR(linked.release, 1, " + pos + " - 1) ELSE linked.release END"
+}
+
 // 分页全局搜索.
 func (m *DocumentSearchResult) FindToPager(keyword string, pageIndex, pageSize, memberId int) (searchResult []*DocumentSearchResult, totalCount int, err error) {
 	o := orm.NewOrm()
@@ -67,6 +79,10 @@ func (m *DocumentSearchResult) FindToPager(keyword string, pageIndex, pageSize, 
 	}
 
 	if memberId <= 0 {
+		blogBody := blogSearchBodySQL()
+		blogFilter := ` LEFT JOIN md_documents AS linked ON blog.blog_type = 1 AND linked.document_id = blog.document_id
+       WHERE blog.blog_status IN ('public','publish') AND (blog.blog_type = 0 OR linked.document_id IS NOT NULL)
+         AND ((` + blogBody + `) LIKE ? OR blog.blog_title LIKE ?)`
 		sql1 := `SELECT count(doc.document_id) as total_count FROM md_documents AS doc
   LEFT JOIN md_books as book ON doc.book_id = book.book_id
 WHERE book.privately_owned = 0 AND (doc.document_name LIKE ? OR doc.release LIKE ?) `
@@ -127,7 +143,7 @@ WHERE book.privately_owned = 0 AND (book.book_name LIKE ? OR book.description LI
          blog.create_time,
          blog.blog_title as document_name,
          blog.blog_identify,
-         blog.blog_release,
+         ` + blogBody + `,
          blog.blog_identify,
          blog.blog_title as book_name,
          blog.member_id,
@@ -136,7 +152,7 @@ WHERE book.privately_owned = 0 AND (book.book_name LIKE ? OR book.description LI
          CASE WHEN blog.blog_title LIKE ? THEN 2 ELSE 1 END AS relevance
        FROM md_blogs AS blog
          LEFT JOIN md_members AS mdmb ON blog.member_id = mdmb.member_id
-       WHERE blog.blog_status = 'public' AND (blog.blog_release LIKE ? OR blog.blog_title LIKE ?)
+         ` + blogFilter + `
      ) AS union_table
 ORDER BY relevance DESC, create_time DESC, document_id DESC
 LIMIT ? OFFSET ?;`
@@ -146,10 +162,7 @@ LIMIT ? OFFSET ?;`
 			logs.Error("查询搜索结果失败 -> ", err)
 			return
 		}
-		sql3 := `       SELECT
-         count(*)
-       FROM md_blogs AS blog
-       WHERE blog.blog_status = 'public' AND (blog.blog_release LIKE ? OR blog.blog_title LIKE ?);`
+		sql3 := "SELECT count(*) FROM md_blogs AS blog" + blogFilter
 
 		c := 0
 		err = o.Raw(escape_sql(sql3), keyword, keyword).QueryRow(&c)
@@ -276,7 +289,7 @@ FROM (
          CASE WHEN blog.blog_title LIKE ? THEN 2 ELSE 1 END AS relevance
        FROM md_blogs AS blog
          LEFT JOIN md_members AS mdmb ON blog.member_id = mdmb.member_id
-       WHERE (blog.blog_status = 'public' OR blog.member_id = ?) AND blog.blog_type = 0 AND
+       WHERE (blog.blog_status IN ('public','publish') OR blog.member_id = ?) AND blog.blog_type = 0 AND
              (blog.blog_release LIKE ? OR blog.blog_title LIKE ?)
      ) AS union_table
 ORDER BY relevance DESC, create_time DESC, document_id DESC
@@ -289,7 +302,7 @@ LIMIT ? OFFSET ?;`
 		sql3 := `       SELECT
          count(*)
        FROM md_blogs AS blog
-       WHERE (blog.blog_status = 'public' OR blog.member_id = ?) AND blog.blog_type = 0 AND
+       WHERE (blog.blog_status IN ('public','publish') OR blog.member_id = ?) AND blog.blog_type = 0 AND
              (blog.blog_release LIKE ? OR blog.blog_title LIKE ?);`
 
 		c := 0

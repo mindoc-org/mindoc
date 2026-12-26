@@ -34,6 +34,13 @@ func (c *BlogController) Prepare() {
 	}
 }
 
+func (c *BlogController) canReadBlog(blog *models.Blog) bool {
+	if blog.BlogStatus == "private" || blog.BlogStatus == "draft" {
+		return c.Member != nil && (blog.MemberId == c.Member.MemberId || c.Member.IsAdministrator())
+	}
+	return true
+}
+
 // 文章阅读
 func (c *BlogController) Index() {
 	c.Prepare()
@@ -49,6 +56,10 @@ func (c *BlogController) Index() {
 
 	if err != nil {
 		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.blog_not_existed"))
+	}
+	if !c.canReadBlog(blog) {
+		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.blog_not_existed"))
+		return
 	}
 
 	if c.Ctx.Input.IsPost() {
@@ -66,6 +77,8 @@ func (c *BlogController) Index() {
 		(c.Member == nil || (blog.MemberId != c.Member.MemberId && !c.Member.IsAdministrator())) { // User isn't author or administrator
 		//如果不存在已输入密码的标记
 		c.TplName = "blog/index_password.tpl"
+		c.Data["Model"] = blog
+		return
 	}
 	if blog.BlogType != 1 {
 		//加载文章附件
@@ -73,7 +86,7 @@ func (c *BlogController) Index() {
 	}
 
 	c.Data["Model"] = blog
-	c.Data["Content"] = template.HTML(blog.BlogRelease)
+	c.Data["Content"] = template.HTML(utils.SafetyProcessor(blog.BlogRelease))
 
 	if blog.BlogExcerpt == "" {
 		c.Data["Description"] = utils.AutoSummary(blog.BlogRelease, 120)
@@ -109,7 +122,7 @@ func (c *BlogController) List() {
 		c.Data["PageHtml"] = pager.HtmlPages()
 		for _, blog := range blogList {
 			//如果没有添加文章摘要，则自动提取
-			if blog.BlogExcerpt == "" {
+			if blog.BlogExcerpt == "" && blog.BlogStatus != "password" {
 				blog.BlogExcerpt = utils.AutoSummary(blog.BlogRelease, 120)
 			}
 			blog.Link()
@@ -249,15 +262,14 @@ func (c *BlogController) ManageSetting() {
 		blog.BlogTitle = blogTitle
 
 		blog.OrderIndex = orderIndex
+		detach := blog.BlogType == 1 && blogType == 0
 		blog.BlogType = blogType
-		if blogType == 1 {
-			blog.DocumentId = documentId
-		}
+		blog.DocumentId = documentId
 		blog.BlogExcerpt = blogExcerpt
 		blog.BlogStatus = blogStatus
 		blog.Password = blogPassword
 
-		if err := blog.Save(); err != nil {
+		if err := blog.SaveSettings(detach); err != nil {
 			logs.Error("保存文章失败 -> ", err)
 			c.JsonResult(6011, i18n.Tr(c.Lang, "message.failed"))
 		} else {
@@ -319,7 +331,7 @@ func (c *BlogController) ManageEdit() {
 		if version > 0 && blog.Version != version && cover != "yes" {
 			c.JsonResult(6005, i18n.Tr(c.Lang, "message.blog_has_modified"))
 		}
-		//如果是关联文章，需要同步关联的文档
+		var linked *models.Document
 		if blog.BlogType == 1 {
 			doc, err := models.NewDocument().Find(blog.DocumentId)
 			if err != nil {
@@ -341,25 +353,25 @@ func (c *BlogController) ManageEdit() {
 				}
 			}
 
-			doc.Markdown = blogContent
-			doc.Release = blogHtml
-			doc.Content = blogHtml
-			doc.ModifyTime = time.Now()
-			doc.ModifyAt = c.Member.MemberId
-			if err := doc.InsertOrUpdate("markdown", "release", "content", "modify_time", "modify_at"); err != nil {
-				logs.Error("保存关联文档时出错 ->", err)
-				c.JsonResult(6004, i18n.Tr(c.Lang, "message.failed"))
+			linked = doc
+			documentVersion, parseErr := c.GetInt64("documentVersion")
+			// Older customised templates send the blog version but no linked revision.
+			// Require confirmation in that case, preserving versionless API writes.
+			if cover != "yes" && ((parseErr == nil && documentVersion != doc.Version) ||
+				(parseErr != nil && (version > 0 || cover == "no" || c.GetString("documentVersion") != ""))) {
+				c.JsonResult(6005, i18n.Tr(c.Lang, "message.blog_has_modified"))
 			}
 		}
 
-		blog.BlogContent = blogContent
-		blog.BlogRelease = blogHtml
 		blog.ModifyAt = c.Member.MemberId
-		blog.Modified = time.Now()
-
-		if err := blog.Save("blog_content", "blog_release", "modify_at", "modify_time", "version"); err != nil {
+		published, err := blog.SaveContent(blogContent, blogHtml, linked)
+		if err == models.ErrEditConflict {
+			c.JsonResult(6005, i18n.Tr(c.Lang, "message.blog_has_modified"))
+		} else if err != nil {
 			logs.Error("保存文章失败 -> ", err)
 			c.JsonResult(6011, i18n.Tr(c.Lang, "message.failed"))
+		} else if !published {
+			c.JsonResult(6012, i18n.Tr(c.Lang, "message.draft_not_published"), map[string]int64{"version": blog.Version, "document_version": blog.DocumentVersion})
 		} else {
 			c.JsonResult(0, "ok", blog)
 		}
@@ -640,7 +652,7 @@ func (c *BlogController) Download() {
 	}
 	blogReadSession := fmt.Sprintf("blog:read:%d", blogId)
 	//如果没有启动匿名访问，或者设置了访问密码
-	if (c.Member == nil && !c.EnableAnonymous) || (blog.BlogStatus == "password" && password != blog.Password && c.CruSession.Get(context.TODO(), blogReadSession) == nil) {
+	if !c.canReadBlog(blog) || (c.Member == nil && !c.EnableAnonymous) || (blog.BlogStatus == "password" && password != blog.Password && c.CruSession.Get(context.TODO(), blogReadSession) == nil) {
 		c.ShowErrorPage(403, i18n.Tr(c.Lang, "message.no_permission"))
 	}
 

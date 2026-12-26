@@ -1,9 +1,5 @@
 $(function () {
-    editormd.katexURL = {
-        css: window.katex.css,
-        jsmain: window.katex.js,
-        jsauto: window.katex.jsauto || (window.katex.js.replace(/\/[^\/]+$/, '') + '/contrib/auto-render.min')
-    };
+    editormd.kaTeXLoaded = !!window.katex && typeof window.katex.render === "function";
     var drawio = new Object()
 
     drawio.processMarkers = function (from, to) {
@@ -224,11 +220,12 @@ $(function () {
         tocm: true,
         previewCodeHighlight: 1,
         highlightStyle: window.highlightStyle ? window.highlightStyle : "github",
-        tex: true,
+        tex: editormd.kaTeXLoaded,
         saveHTMLToTextarea: true,
         codeFold: true,
 
         onload: function() {
+            this.cm.on("change", function () { resetEditorChanged(true); });
             this.registerHelper()
             this.hideToolbar();
             var keyMap = {
@@ -266,7 +263,6 @@ $(function () {
                 }
             });
 
-            window.isLoad = true;
             this.tableEditor = TableEditor.initTableEditor(this.cm)
         },
         onchange: function () {
@@ -281,8 +277,6 @@ $(function () {
 
             var cm = window.editor.cm;
             drawio.processMarkers(cm.firstLine(), cm.lastLine() + 1)
-
-            resetEditorChanged(true);
         }
     });
 
@@ -349,13 +343,11 @@ $(function () {
     }
 
     function insertToMarkdown(body) {
-        window.isLoad = true;
         window.editor.insertValue(body);
         window.editor.setCursor({ line: 0, ch: 0 });
         resetEditorChanged(true);
     }
     function insertAndClearToMarkdown(body) {
-        window.isLoad = true;
         window.editor.clear();
         window.editor.insertValue(body);
         window.editor.setCursor({ line: 0, ch: 0 });
@@ -480,10 +472,10 @@ $(function () {
             layer.close(index);
 
             if (res.errcode === 0) {
-                window.isLoad = true;
                 try {
                     window.editor.clear();
                     window.editor.insertValue(res.data.markdown);
+                    resetEditorChanged(false);
                     window.editor.setCursor({ line: 0, ch: 0 });
                 } catch (e) {
                     console.log(e);
@@ -558,7 +550,9 @@ $(function () {
             dataType: "json",
             success: function (res) {
                 if (res.errcode === 0) {
-                    resetEditorChanged(false);
+                    if (window.selectNode && window.selectNode.id == doc_id) {
+                        resetEditorChanged(window.editor.getMarkdown() !== content);
+                    }
                     for (var i in window.documentCategory) {
                         var item = window.documentCategory[i];
 
@@ -605,12 +599,11 @@ $(function () {
      * @param $is_change
      */
     function resetEditorChanged($is_change) {
-        if ($is_change && !window.isLoad) {
+        if ($is_change) {
             $("#markdown-save").removeClass('disabled').addClass('change');
         } else {
             $("#markdown-save").removeClass('change').addClass('disabled');
         }
-        window.isLoad = false;
     }
 
     /**
@@ -647,7 +640,6 @@ $(function () {
                     window.treeCatalog.select_node(data);
                 }
                 pushDocumentCategory(data);
-                $("#markdown-save").removeClass('change').addClass('disabled');
                 $("#addDocumentModal").modal('hide');
             } else {
                 showError(res.message, "#add-error-message");
@@ -762,7 +754,6 @@ $(function () {
         }
         var body = $("#template-" + $this).html();
         if (body) {
-            window.isLoad = true;
             window.editor.clear();
             window.editor.insertValue(body);
             window.editor.setCursor({ line: 0, ch: 0 });
@@ -857,7 +848,6 @@ $(function () {
                     layer.msg($res.message);
                     return;
                 }
-                window.isLoad = true;
                 window.editor.clear();
                 window.editor.insertValue($res.data.template_content);
                 window.editor.setCursor({ line: 0, ch: 0 });

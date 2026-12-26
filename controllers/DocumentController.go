@@ -76,7 +76,7 @@ func (c *DocumentController) Index() {
 		if err == nil {
 			selected = doc.DocumentId
 			c.Data["Title"] = doc.DocumentName
-			c.Data["Content"] = template.HTML(doc.Release)
+			c.Data["Content"] = template.HTML(utils.SafetyProcessor(doc.Release))
 			c.Data["Description"] = utils.AutoSummary(doc.Release, 120)
 			c.Data["FoldSetting"] = "first"
 
@@ -190,6 +190,24 @@ func (c *DocumentController) Read() {
 	if doc.BookId != bookResult.BookId {
 		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.doc_not_exist"))
 	}
+	// 复用阅读页的项目目录，拒绝已删除或已改名的旧缓存。
+	treeJson, err := models.NewDocument().FindDocumentTree2(bookResult.BookId)
+	if err != nil {
+		c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.build_doc_tree_error"))
+		return
+	}
+	found := false
+	for _, node := range treeJson {
+		if node.DocumentId == doc.DocumentId && node.Identify == doc.Identify {
+			doc.ViewCount = node.ViewCount
+			found = true
+			break
+		}
+	}
+	if !found {
+		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.doc_not_exist"))
+		return
+	}
 	doc.Lang = c.Lang
 	doc.Processor()
 
@@ -199,17 +217,12 @@ func (c *DocumentController) Read() {
 	}
 
 	// prev,next
-	treeJson, err := models.NewDocument().FindDocumentTree2(bookResult.BookId)
-	if err != nil {
-		logs.Error("生成项目文档树时出错 ->", err)
-	}
-
 	res := getTreeRecursive(treeJson, 0)
 	flat := make([]DocumentTreeFlatten, 0)
 	Flatten(res, &flat)
 	var index int
 	for i, v := range flat {
-		if v.Identify == id {
+		if v.DocumentId == doc.DocumentId {
 			index = i
 		}
 	}
@@ -235,7 +248,6 @@ func (c *DocumentController) Read() {
 
 	doc.IncrViewCount(doc.DocumentId)
 	doc.ViewCount = doc.ViewCount + 1
-	doc.PutToCache()
 
 	if c.IsAjax() {
 		var data struct {
@@ -333,13 +345,13 @@ func (c *DocumentController) resolveEditDocument(bookId int, id string) (*models
 
 	doc := models.NewDocument()
 	if docId, err := strconv.Atoi(id); err == nil {
-		doc, err = doc.FromCacheById(docId)
+		doc, err = doc.Find(docId)
 		if err != nil {
 			return nil, err
 		}
 	} else {
 		var err error
-		doc, err = doc.FromCacheByIdentify(id, bookId)
+		doc, err = doc.FindByIdentityFirst(id, bookId)
 		if err != nil {
 			return nil, err
 		}
@@ -497,14 +509,19 @@ func (c *DocumentController) Create() {
 		}
 	}
 
-	document, _ := models.NewDocument().Find(docId)
+	document, err := models.NewDocument().Find(docId)
+	if docId > 0 && (err != nil || document.BookId != bookId) {
+		c.JsonResult(6003, i18n.Tr(c.Lang, "message.doc_not_exist"))
+		return
+	}
+	previous := *document
 
 	document.MemberId = c.Member.MemberId
 	document.BookId = bookId
 
 	document.Identify = docIdentify
 
-	document.Version = time.Now().Unix()
+	document.Version = max(previous.Version+1, time.Now().Unix())
 	document.DocumentName = docName
 	document.ParentId = parentId
 
@@ -516,10 +533,13 @@ func (c *DocumentController) Create() {
 		document.IsOpen = 0
 	}
 
-	if err := document.InsertOrUpdate(); err != nil {
+	if err := document.InsertOrUpdate("member_id", "identify", "document_name", "parent_id", "is_open", "version", "modify_time"); err != nil {
 		logs.Error("添加或更新文档时出错 -> ", err)
 		c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
 	} else {
+		if previous.DocumentId > 0 {
+			previous.InvalidateCache()
+		}
 		c.JsonResult(0, "ok", document)
 	}
 }
@@ -967,35 +987,35 @@ func (c *DocumentController) Content() {
 			doc.MarkdownTheme = markdownTheme
 		}
 
-		doc.Version = time.Now().Unix()
 		doc.Content = content
 		doc.ModifyAt = c.Member.MemberId
 
-		if err := doc.InsertOrUpdate(); err != nil {
+		if err := doc.SaveDraft(orm.NewOrm(), false); err == models.ErrEditConflict {
+			c.JsonResult(6005, i18n.Tr(c.Lang, "message.confirm_override_doc"))
+		} else if err != nil {
 			logs.Error("InsertOrUpdate => ", err)
 			c.JsonResult(6006, i18n.Tr(c.Lang, "message.failed"))
 		}
 
-		// 如果启用了文档历史，则添加历史文档
-		///如果两次保存的MD5值不同则保存为历史，否则忽略
-		go func(history *models.DocumentHistory) {
-			if c.EnableDocumentHistory && cryptil.Md5Crypt(history.Markdown) != cryptil.Md5Crypt(doc.Markdown) {
-				_, err = history.InsertOrUpdate()
-				if err != nil {
+		// 在请求内判断是否需要保留历史，异步写入只使用已复制的旧版本。
+		if c.EnableDocumentHistory && history.Markdown != doc.Markdown {
+			go func() {
+				if _, err := history.InsertOrUpdate(); err != nil {
 					logs.Error("DocumentHistory InsertOrUpdate => ", err)
 				}
-			}
-		}(history)
+			}()
+		}
 
 		//如果启用了自动发布
 		if autoRelease {
-			go func() {
-				doc.Lang = c.Lang
-				err := doc.ReleaseContent()
-				if err == nil {
-					logs.Informational(i18n.Tr(c.Lang, "message.doc_auto_published")+"-> document_id=%d;document_name=%s", doc.DocumentId, doc.DocumentName)
+			go func(doc models.Document, lang string) {
+				doc.Lang = lang
+				if err := doc.ReleaseContent(); err != nil {
+					logs.Error("文档 %d 自动发布失败: %v", doc.DocumentId, err)
+					return
 				}
-			}()
+				logs.Informational(i18n.Tr(lang, "message.doc_auto_published")+"-> document_id=%d;document_name=%s", doc.DocumentId, doc.DocumentName)
+			}(*doc, c.Lang)
 		}
 
 		c.JsonResult(0, "ok", doc)
@@ -1007,6 +1027,10 @@ func (c *DocumentController) Content() {
 		return
 	}
 
+	if doc.BookId != bookId {
+		c.JsonResult(6004, i18n.Tr(c.Lang, "message.dock_not_belong_project"))
+		return
+	}
 	attach, err := models.NewAttachment().FindListByDocumentId(doc.DocumentId)
 	if err == nil {
 		doc.AttachList = attach
@@ -1063,11 +1087,22 @@ func (c *DocumentController) Export() {
 		if bookResult.Editor != EditorMarkdown && bookResult.Editor != EditorCherryMarkdown {
 			c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.cur_project_not_support_md"))
 		}
-		p, err := bookResult.ExportMarkdown(c.CruSession.SessionID(context.TODO()))
-
+		// 草稿备份不能进入公开的 uploads，也不能和其他请求共用 ZIP。
+		dir, err := os.MkdirTemp("", "mindoc-export-*")
 		if err != nil {
 			c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.failed"))
+			return
 		}
+		defer os.RemoveAll(dir)
+		withDrafts := c.Member != nil && (c.Member.IsAdministrator() ||
+			bookResult.RoleId == conf.BookFounder || bookResult.RoleId == conf.BookAdmin || bookResult.RoleId == conf.BookEditor)
+		p, err := bookResult.ExportMarkdown(dir, withDrafts)
+		if err != nil {
+			logs.Error("导出 Markdown 失败: %v", err)
+			c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.failed"))
+			return
+		}
+		c.Ctx.Output.Header("Cache-Control", "private, no-store")
 		c.Ctx.Output.Download(p, bookResult.BookName+".zip")
 
 		c.StopRun()
@@ -1098,7 +1133,7 @@ func (c *DocumentController) Export() {
 		c.Abort("200")
 
 	} else if output == "pdf" || output == "epub" || output == "docx" || output == "mobi" {
-		if err := models.BackgroundConvert(c.CruSession.SessionID(context.TODO()), bookResult); err != nil && err != gopool.ErrHandlerIsExist {
+		if err := models.BackgroundConvert(bookResult); err != nil && err != gopool.ErrHandlerIsExist {
 			c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.export_failed"))
 		}
 
@@ -1429,8 +1464,8 @@ func (c *DocumentController) Compare() {
 		c.Data["HistoryContent"] = history.Markdown
 		c.Data["Content"] = doc.Markdown
 	} else {
-		c.Data["HistoryContent"] = template.HTML(history.Content)
-		c.Data["Content"] = template.HTML(doc.Content)
+		c.Data["HistoryContent"] = template.HTML(utils.FilterEditorHTML(history.Content))
+		c.Data["Content"] = template.HTML(utils.FilterEditorHTML(doc.Content))
 	}
 }
 

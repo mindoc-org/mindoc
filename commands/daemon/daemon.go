@@ -12,6 +12,7 @@ import (
 	"github.com/mindoc-org/mindoc/commands"
 	"github.com/mindoc-org/mindoc/conf"
 	"github.com/mindoc-org/mindoc/controllers"
+	"github.com/mindoc-org/mindoc/routers"
 )
 
 type Daemon struct {
@@ -47,6 +48,7 @@ func (d *Daemon) Start(s service.Service) error {
 func (d *Daemon) Run() {
 
 	commands.ResolveCommand(d.config.Arguments)
+	routers.RegisterConfiguredRoutes()
 
 	commands.RegisterFunction()
 

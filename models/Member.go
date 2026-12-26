@@ -330,7 +330,7 @@ func (m *Member) Add() error {
 			return errors.New("密码不能为空且必须在6-50个字符之间")
 		}
 	}
-	if c, err := o.QueryTable(m.TableNameWithPrefix()).Filter("email", m.Email).Count(); err == nil && c > 0 {
+	if c, err := o.QueryTable(m).Filter("email", m.Email).Count(); err == nil && c > 0 {
 		return errors.New("邮箱已被使用")
 	}
 

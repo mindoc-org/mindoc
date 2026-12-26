@@ -2,6 +2,7 @@ package segmenter
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,7 +20,7 @@ var (
 	segmenterOnce sync.Once
 	jiebaCut      *gojieba.Jieba
 	// 停用词集合
-	stopWords map[string]bool
+	stopWords            map[string]bool
 	technicalTermPattern = regexp.MustCompile(`(?i)[a-z0-9][a-z0-9+#._/-]{1,63}`)
 )
 
@@ -52,34 +53,44 @@ func getDictDir() string {
 	return filepath.Join(conf.WorkingDirectory, "lib", "jieba")
 }
 
-// ensureDictDir 确保词典目录存在
-func ensureDictDir() error {
-	dictDir := getDictDir()
-	if _, err := os.Stat(dictDir); os.IsNotExist(err) {
-		return os.MkdirAll(dictDir, 0755)
+func dictionaryPaths() []string {
+	dir := getDictDir()
+	return []string{
+		filepath.Join(dir, "jieba.dict.utf8"),
+		filepath.Join(dir, "hmm_model.utf8"),
+		filepath.Join(dir, "user.dict.utf8"),
+		filepath.Join(dir, "idf.utf8"),
+		filepath.Join(dir, "stop_words.utf8"),
 	}
+}
+
+// Prepare 在清空旧索引前确认本次进程能加载分词器。
+func Prepare() error {
+	for _, path := range dictionaryPaths() {
+		f, err := os.Open(path)
+		if err != nil {
+			return fmt.Errorf("加载分词词典: %w", err)
+		}
+		info, err := f.Stat()
+		f.Close()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || (info.Size() == 0 && filepath.Base(path) != "user.dict.utf8") {
+			return fmt.Errorf("分词词典无效: %s", path)
+		}
+	}
+	initJieba()
 	return nil
 }
 
 // initJieba 初始化 jieba 分词器
 func initJieba() {
 	segmenterOnce.Do(func() {
-		dictDir := getDictDir()
-
-		// 显式传入词典路径
-		jiebaDict := filepath.Join(dictDir, "jieba.dict.utf8")
-		hmmDict := filepath.Join(dictDir, "hmm_model.utf8")
-		userDict := filepath.Join(dictDir, "user.dict.utf8")
-		idfDict := filepath.Join(dictDir, "idf.utf8")
-		stopWordsDict := filepath.Join(dictDir, "stop_words.utf8")
-		// 确保词典目录存在
-		if err := ensureDictDir(); err != nil {
-			logs.Error("创建词典目录失败 ->", err)
-		}
-		// 创建分词器
-		jiebaCut = gojieba.NewJieba(jiebaDict, hmmDict, userDict, idfDict, stopWordsDict)
+		paths := dictionaryPaths()
+		jiebaCut = gojieba.NewJieba(paths...)
 		// 加载停用词表
-		stopWords = loadStopWords(stopWordsDict)
+		stopWords = loadStopWords(paths[4])
 		logs.Info("jieba分词器初始化完成, 停用词数:", len(stopWords))
 	})
 }

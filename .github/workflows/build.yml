@@ -10,8 +10,6 @@ jobs:
   build:
     name: ${{ matrix.config.name }}
     runs-on: ${{ matrix.config.os }}
-    outputs:
-        tag: ${{ steps.git.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -19,35 +17,50 @@ jobs:
           - {
               name: "Windows Latest MSVC",
               artifact: "windows",
+              binary: "mindoc.exe",
               os: windows-latest
             }
           - {
               name: "Ubuntu Latest GCC",
               artifact: "linux",
+              binary: "mindoc",
               os: ubuntu-latest
             }
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: 1.24.0
+          go-version-file: go.mod
 
       - name: Build
         run: |
-          go mod tidy
-          go build -v
+          go mod tidy -diff
+          go build -mod=readonly -tags mindoc_release -v -o ${{ matrix.config.binary }} ${{ runner.os == 'Windows' && '-ldflags=-extldflags=-static' || '' }} .
 
-      # - name: Test
-      #  run: go test -v ./...
+      # TestSend contacts a real SMTP server.
+      - name: Test
+        run: go test -mod=readonly -count=1 -skip '^TestSend$' ./...
+
+      - name: Check Go vulnerabilities
+        if: runner.os == 'Linux'
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: Verify runtime files
+        shell: bash
+        run: |
+          test -s "${{ matrix.config.binary }}"
+          for dict in jieba.dict hmm_model user.dict idf stop_words; do
+            test -s "lib/jieba/$dict.utf8"
+          done
+          test -s static/table-editor/dist/index.js
+          test -s views/blog/manage_edit.tpl
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           path: |
-            conf/**/*
-            static/**/*
-            views/**/*
-            mindoc.*
-          name: mindoc-${{ matrix.config.artifact }}-${{ steps.git.outputs.tag }}.7z
+            ${{ matrix.config.binary }}
+            LICENSE.md
+          name: mindoc-${{ matrix.config.artifact }}-${{ github.sha }}

@@ -42,7 +42,7 @@ func (item *Itemsets) TableNameWithPrefix() string {
 }
 
 func (item *Itemsets) QueryTable() orm.QuerySeter {
-	return orm.NewOrm().QueryTable(item.TableNameWithPrefix())
+	return orm.NewOrm().QueryTable(item)
 }
 
 func NewItemsets() *Itemsets {

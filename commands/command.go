@@ -28,12 +28,13 @@ import (
 	"github.com/lifei6671/gocaptcha"
 	"github.com/mindoc-org/mindoc/cache"
 	"github.com/mindoc-org/mindoc/conf"
+	"github.com/mindoc-org/mindoc/internal/upgrade"
 	"github.com/mindoc-org/mindoc/models"
 	"github.com/mindoc-org/mindoc/utils/filetil"
 )
 
-// RegisterDataBase 注册数据库
-func RegisterDataBase() {
+// RegisterDataBase 注册数据库，返回是否需要为新 SQLite 文件初始化表结构。
+func RegisterDataBase() (newSQLite bool) {
 	logs.Info("正在初始化数据库配置.")
 	dbadapter, _ := web.AppConfig.String("db_adapter")
 	orm.DefaultTimeLoc = time.Local
@@ -72,16 +73,18 @@ func RegisterDataBase() {
 			database = p
 		}
 
-		dbPath := filepath.Dir(database)
-
-		if _, err := os.Stat(dbPath); err != nil && os.IsNotExist(err) {
-			_ = os.MkdirAll(dbPath, 0777)
+		dbFile, _, _ := strings.Cut(database, "?")
+		if err := os.MkdirAll(filepath.Dir(dbFile), 0755); err != nil {
+			log.Fatal("创建数据库目录失败: ", err)
 		}
+		info, statErr := os.Stat(dbFile)
+		newSQLite = os.IsNotExist(statErr) || (statErr == nil && info.Size() == 0)
 
 		err := orm.RegisterDataBase("default", "sqlite3", database)
 
 		if err != nil {
 			logs.Error("注册默认数据库失败->", err)
+			os.Exit(1)
 		}
 	} else if strings.EqualFold(dbadapter, "postgres") {
 		host, _ := web.AppConfig.String("db_host")
@@ -112,11 +115,11 @@ func RegisterDataBase() {
 		os.Exit(1)
 	}
 	logs.Info("数据库初始化完成.")
+	return newSQLite
 }
 
-// RegisterModel 注册Model
-func RegisterModel() {
-	orm.RegisterModelWithPrefix(conf.GetDatabasePrefix(),
+func siteModels() []any {
+	return []any{
 		new(models.Member),
 		new(models.Book),
 		new(models.Relationship),
@@ -138,7 +141,12 @@ func RegisterModel() {
 		new(models.WorkWeixinAccount),
 		new(models.DingTalkAccount),
 		new(models.ContentReverseIndex),
-	)
+	}
+}
+
+// RegisterModel 注册Model
+func RegisterModel() {
+	orm.RegisterModelWithPrefix(conf.GetDatabasePrefix(), siteModels()...)
 	gob.Register(models.Blog{})
 	gob.Register(models.Document{})
 	gob.Register(models.Template{})
@@ -230,28 +238,21 @@ func RegisterCommand() {
 
 	if len(os.Args) >= 2 && os.Args[1] == "install" {
 		ResolveCommand(os.Args[2:])
-		Install()
+		fmt.Println("Install Successfully!")
+		os.Exit(0)
 	} else if len(os.Args) >= 2 && os.Args[1] == "version" {
 		CheckUpdate()
 		os.Exit(0)
 	} else if len(os.Args) >= 2 && os.Args[1] == "update" {
+		ResolveCommand(os.Args[2:])
 		Update()
 		os.Exit(0)
 	} else if len(os.Args) >= 2 && os.Args[1] == "reindex" {
 		ResolveCommand(os.Args[2:])
-		fmt.Println("开始全量重建倒排索引...")
-		if err := models.RebuildAllIndexes(); err != nil {
-			fmt.Println("倒排索引重建失败，索引表可能处于部分重建状态，请重新执行 reindex:", err)
-			os.Exit(1)
-		}
 		fmt.Println("倒排索引重建完成")
 		os.Exit(0)
 	}
 
-}
-
-func shouldInitializeMissingIndexes() bool {
-	return !(len(os.Args) >= 2 && os.Args[1] == "reindex")
 }
 
 // 注册模板函数
@@ -353,6 +354,9 @@ func RegisterFunction() {
 		}
 		lang := langItemSplit[0]
 		i18nMap[lang] = langItemSplit[1]
+		if i18n.IsExist(lang) {
+			continue
+		}
 		if err := i18n.SetMessage(lang, conf.WorkingDir("conf", "lang", lang+".ini")); err != nil {
 			logs.Error("Fail to set message file: " + err.Error())
 			return
@@ -374,6 +378,7 @@ func RegisterFunction() {
 // 解析命令
 func ResolveCommand(args []string) {
 	flagSet := flag.NewFlagSet("MinDoc command: ", flag.ExitOnError)
+	bootstrap := flagSet.Bool("bootstrap", false, "initialize an empty installation before serving")
 	flagSet.StringVar(&conf.ConfigurationFile, "config", "", "MinDoc configuration file.")
 	flagSet.StringVar(&conf.WorkingDirectory, "dir", "", "MinDoc working directory.")
 	flagSet.StringVar(&conf.LogFile, "log", "", "MinDoc log file path.")
@@ -388,15 +393,22 @@ func ResolveCommand(args []string) {
 		}
 	}
 
+	if err := upgrade.Prepare(conf.WorkingDirectory); err != nil {
+		log.Fatal("资源迁移失败，修复后重新启动: ", err)
+	}
+	command := ""
+	if len(os.Args) > 1 {
+		command = os.Args[1]
+	}
+	install := *bootstrap || command == "install"
 	if conf.ConfigurationFile == "" {
 		conf.ConfigurationFile = conf.WorkingDir("conf", "app.conf")
 		config := conf.WorkingDir("conf", "app.conf.example")
-		if !filetil.FileExists(conf.ConfigurationFile) && filetil.FileExists(config) {
-			_ = filetil.CopyFile(conf.ConfigurationFile, config)
+		if _, err := os.Lstat(conf.ConfigurationFile); command == "install" && os.IsNotExist(err) {
+			if err := copyInitialConfig(config, conf.ConfigurationFile); err != nil {
+				log.Fatal("初始化配置失败: ", err)
+			}
 		}
-	}
-	if err := gocaptcha.ReadFonts(conf.WorkingDir("static", "fonts"), ".ttf"); err != nil {
-		log.Fatal("读取字体文件时出错 -> ", err)
 	}
 
 	if err := web.LoadAppConfig("ini", conf.ConfigurationFile); err != nil {
@@ -414,7 +426,9 @@ func ResolveCommand(args []string) {
 	conf.AutoLoadDelay = web.AppConfig.DefaultInt("config_auto_delay", 0)
 	uploads := conf.WorkingDir("uploads")
 
-	_ = os.MkdirAll(uploads, 0666)
+	if err := os.MkdirAll(uploads, 0755); err != nil {
+		logs.Error("创建上传目录失败: %v", err)
+	}
 
 	web.BConfig.WebConfig.StaticDir["/static"] = filepath.Join(conf.WorkingDirectory, "static")
 	web.BConfig.WebConfig.StaticDir["/uploads"] = uploads
@@ -434,11 +448,23 @@ func ResolveCommand(args []string) {
 		log.Fatal("读取字体失败 ->", err)
 	}
 
-	RegisterDataBase()
+	newSQLite := RegisterDataBase()
 	RegisterCache()
+	// Windows 目录挂载到 Docker Desktop 后，新文件首次写入时 inode 可能变化。
+	// 仅在新库建表时避免复用旧句柄，建表后恢复 database/sql 的默认连接池。
+	if newSQLite {
+		orm.SetMaxIdleConns("default", 0)
+	}
 	RegisterModel()
+	if newSQLite {
+		orm.SetMaxIdleConns("default", 2)
+	}
 	RegisterLogger(conf.LogFile)
-	if shouldInitializeMissingIndexes() {
+	initialization(install)
+	if err := models.MigratePublishedSearch(command == "reindex"); err != nil {
+		log.Fatal("升级失败，服务未启动。请修复后重试: ", err)
+	}
+	if command != "reindex" && command != "install" && command != "update" {
 		models.InitializeMissingIndexes()
 	}
 
@@ -463,7 +489,8 @@ func RegisterCache() {
 
 		fileConfig := make(map[string]string, 0)
 
-		fileConfig["CachePath"] = cacheFilePath
+		// Keep the new cache separate from legacy files and exported books.
+		fileConfig["CachePath"] = filepath.Join(cacheFilePath, "beego-sha256")
 		fileConfig["DirectoryLevel"] = web.AppConfig.DefaultString("cache_file_dir_level", "2")
 		fileConfig["EmbedExpiry"] = web.AppConfig.DefaultString("cache_file_expiry", "120")
 		fileConfig["FileSuffix"] = web.AppConfig.DefaultString("cache_file_suffix", ".bin")
@@ -474,7 +501,11 @@ func RegisterCache() {
 			os.Exit(1)
 		}
 
-		_ = fileCache.StartAndGC(string(bc))
+		if err := fileCache.StartAndGC(string(bc)); err != nil {
+			logs.Error("初始化文件缓存失败，已禁用缓存: %v", err)
+			cache.Init(&cache.NullCache{})
+			return
+		}
 
 		cache.Init(fileCache)
 
@@ -620,9 +651,6 @@ func init() {
 
 	if configPath, err := filepath.Abs(conf.ConfigurationFile); err == nil {
 		conf.ConfigurationFile = configPath
-	}
-	if err := gocaptcha.ReadFonts(conf.WorkingDir("static", "fonts"), ".ttf"); err != nil {
-		log.Fatal("读取字体文件失败 ->", err)
 	}
 	gob.Register(models.Member{})
 

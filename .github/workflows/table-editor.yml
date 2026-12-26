@@ -1,0 +1,50 @@
+name: Markdown editors
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/table-editor.yml'
+      - 'tools/table-editor/**'
+      - 'static/table-editor/**'
+      - 'static/editor.md/**'
+      - 'static/js/blog.js'
+      - 'static/js/editor.js'
+      - 'static/js/markdown.js'
+      - 'static/katex/**'
+      - 'views/blog/manage_edit.tpl'
+      - 'views/document/markdown_edit_template.tpl'
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/table-editor.yml'
+      - 'tools/table-editor/**'
+      - 'static/table-editor/**'
+      - 'static/editor.md/**'
+      - 'static/js/blog.js'
+      - 'static/js/editor.js'
+      - 'static/js/markdown.js'
+      - 'static/katex/**'
+      - 'views/blog/manage_edit.tpl'
+      - 'views/document/markdown_edit_template.tpl'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/table-editor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm audit
+      - run: git ls-files --error-unmatch -- ../../static/table-editor/dist/index.js
+      - run: npm run build
+      - run: git diff --exit-code -- ../../static/table-editor/dist/index.js
+      - run: npx --no-install playwright install --with-deps --only-shell chromium
+      - run: npm test

@@ -2,11 +2,17 @@ package models
 
 import (
 	"bytes"
+	"fmt"
+	"html"
+	"io"
+	"io/fs"
 	"io/ioutil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"encoding/json"
@@ -20,6 +26,7 @@ import (
 	"github.com/beego/i18n"
 	"github.com/mindoc-org/mindoc/conf"
 	"github.com/mindoc-org/mindoc/converter"
+	"github.com/mindoc-org/mindoc/utils"
 	"github.com/mindoc-org/mindoc/utils/cryptil"
 	"github.com/mindoc-org/mindoc/utils/filetil"
 	"github.com/mindoc-org/mindoc/utils/gopool"
@@ -29,6 +36,8 @@ import (
 )
 
 var (
+	exportMu                 sync.Mutex
+	exportJobs               = make(map[int]*exportJob)
 	exportLimitWorkerChannel = gopool.NewChannelPool(conf.GetExportLimitNum(), conf.GetExportQueueLimitNum())
 )
 
@@ -258,15 +267,67 @@ func (m *BookResult) ToBookResult(book Book) *BookResult {
 	return m
 }
 
-// 后台转换
-func BackgroundConvert(sessionId string, bookResult *BookResult) error {
+type exportJob struct {
+	bookID  int
+	failure error
+}
 
+// 转换期间允许继续编辑，仅在最终替换文件时与失效操作互斥。
+func (job *exportJob) publish(source, output string, names []string) error {
+	stage, err := os.MkdirTemp(output, ".export-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	for _, name := range names {
+		if err := filetil.CopyFile(filepath.Join(source, name), filepath.Join(stage, name)); err != nil {
+			return fmt.Errorf("复制导出文件 %s: %w", name, err)
+		}
+	}
+	exportMu.Lock()
+	defer exportMu.Unlock()
+	if exportJobs[job.bookID] != job {
+		return nil
+	}
+	for _, name := range names {
+		if err := os.Rename(filepath.Join(stage, name), filepath.Join(output, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// 后台转换
+func BackgroundConvert(bookResult *BookResult) error {
+	id := bookResult.BookId
+	exportMu.Lock()
+	if job := exportJobs[id]; job != nil && job.failure != nil {
+		delete(exportJobs, id)
+		exportMu.Unlock()
+		return job.failure
+	}
+	exportMu.Unlock()
 	if err := converter.CheckConvertCommand(); err != nil {
 		logs.Error("检查转换程序失败 -> ", err)
 		return err
 	}
 	err := exportLimitWorkerChannel.LoadOrStore(bookResult.Identify, func() {
-		bookResult.Converter(sessionId)
+		job := &exportJob{bookID: id}
+		exportMu.Lock()
+		exportJobs[id] = job
+		exportMu.Unlock()
+		_, err := bookResult.convert(job)
+		exportMu.Lock()
+		defer exportMu.Unlock()
+		if exportJobs[id] != job {
+			return
+		}
+		if err != nil {
+			logs.Error("项目 %d 转换失败: %v", bookResult.BookId, err)
+			job.failure = err
+		} else {
+			delete(exportJobs, id)
+		}
 	})
 
 	if err != nil {
@@ -278,8 +339,135 @@ func BackgroundConvert(sessionId string, bookResult *BookResult) error {
 	return nil
 }
 
+// 仅复制公开资源目录内的图片，避免把文档里的路径当成本地任意文件。
+func copyExportImage(src, dir string) (string, error) {
+	u, err := url.Parse(src)
+	if err != nil || u.IsAbs() || u.Host != "" {
+		return "", os.ErrInvalid
+	}
+	name := strings.TrimPrefix(u.Path, "/")
+	root, relative, _ := strings.Cut(name, "/")
+	if (root != "uploads" && root != "static") || !fs.ValidPath(relative) ||
+		strings.Contains(relative, "\\") || !filetil.IsImageExt(relative) {
+		return "", os.ErrInvalid
+	}
+	in, err := os.OpenInRoot(filepath.Join(conf.WorkingDirectory, root), relative)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	dst := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+		return "", err
+	}
+	out, err := os.Create(dst)
+	if err != nil {
+		return "", err
+	}
+	_, err = io.Copy(out, in)
+	if closeErr := out.Close(); err != nil {
+		return "", err
+	} else if closeErr != nil {
+		return "", closeErr
+	}
+	return dst, nil
+}
+
+func markdownImage(src, baseDir, dir string) string {
+	dst, err := copyExportImage(src, baseDir)
+	if err != nil {
+		return src
+	}
+	rel, err := filepath.Rel(dir, dst)
+	if err != nil {
+		return src
+	}
+	return filepath.ToSlash(rel)
+}
+
+func legacyMarkdown(release, baseDir, dir string) string {
+	safe := utils.SafetyProcessor(release)
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(safe))
+	if err != nil {
+		return safe
+	}
+	doc.Find("img[src]").Each(func(_ int, img *goquery.Selection) {
+		img.SetAttr("src", markdownImage(img.AttrOr("src", ""), baseDir, dir))
+	})
+	body, err := doc.Find("body").Html()
+	if err != nil {
+		return safe
+	}
+	return body
+}
+
+// 先在发布片段上处理图片和页脚，避免导出模板增加解析深度。
+func exportBody(release, tempOutputPath string) (string, error) {
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(release))
+	if err != nil {
+		// 无法解析的旧版本与阅读页一样降级为文本，不阻断整本书。
+		logs.Warn("导出正文按纯文本处理: %v", err)
+		return html.EscapeString(release), nil
+	}
+	doc.Find("img").Each(func(i int, contentSelection *goquery.Selection) {
+		if src, ok := contentSelection.Attr("src"); ok {
+			//var encodeString string
+			dstSrcString := "Images/" + filepath.Base(src)
+
+			//如果是本地路径则直接读取文件内容
+			if strings.HasPrefix(src, "/") {
+				dst, err := copyExportImage(src, filepath.Join(tempOutputPath, "Images"))
+				if err != nil {
+					logs.Error("复制图片失败 -> ", err, src)
+					return
+				}
+				rel, err := filepath.Rel(tempOutputPath, dst)
+				if err != nil {
+					return
+				}
+				dstSrcString = filepath.ToSlash(rel)
+
+			} else {
+				client := &http.Client{}
+				if req, err := http.NewRequest("GET", src, nil); err == nil {
+					req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_13_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/67.0.3396.99 Safari/537.36")
+					req.Header.Set("Referer", src)
+					//10秒连接超时时间
+					client.Timeout = time.Second * 100
+
+					if resp, err := client.Do(req); err == nil {
+
+						defer resp.Body.Close()
+
+						if body, err := ioutil.ReadAll(resp.Body); err == nil {
+							//encodeString = base64.StdEncoding.EncodeToString(body)
+							if err := ioutil.WriteFile(filepath.Join(tempOutputPath, dstSrcString), body, 0755); err != nil {
+								logs.Error("下载图片失败 -> ", err, src)
+								return
+							}
+						} else {
+							logs.Error("下载图片失败 -> ", err, src)
+							return
+						}
+					} else {
+						logs.Error("下载图片失败 -> ", err, src)
+						return
+					}
+				}
+			}
+			contentSelection.SetAttr("src", dstSrcString)
+		}
+	})
+	//移除文档底部的更新信息
+	if selection := doc.Find("div.wiki-bottom").First(); selection.Size() > 0 {
+		selection.Remove()
+	}
+
+	return doc.Find("body").Html()
+}
+
 // 导出PDF、word等格式
-func (m *BookResult) Converter(sessionId string) (ConvertBookResult, error) {
+func (m *BookResult) convert(job *exportJob) (ConvertBookResult, error) {
 
 	convertBookResult := ConvertBookResult{}
 
@@ -292,24 +480,20 @@ func (m *BookResult) Converter(sessionId string) (ConvertBookResult, error) {
 	docxpath := filepath.Join(outputPath, "book.docx")
 
 	//先将转换的文件储存到临时目录
-	tempOutputPath := filepath.Join(os.TempDir(), sessionId, m.Identify, "source") //filepath.Abs(filepath.Join("cache", sessionId))
-
-	sourceDir := strings.TrimSuffix(tempOutputPath, "source")
-	if filetil.FileExists(sourceDir) {
-		if err := os.RemoveAll(sourceDir); err != nil {
-			logs.Error("删除临时目录失败 ->", sourceDir, err)
-		}
+	sourceDir, err := os.MkdirTemp("", "mindoc-convert-")
+	if err != nil {
+		return convertBookResult, err
 	}
+	defer os.RemoveAll(sourceDir)
+	tempOutputPath := filepath.Join(sourceDir, "source")
 
 	if err := os.MkdirAll(outputPath, 0766); err != nil {
-		logs.Error("创建目录失败 -> ", outputPath, err)
+		return convertBookResult, err
 	}
 	if err := os.MkdirAll(tempOutputPath, 0766); err != nil {
-		logs.Error("创建目录失败 -> ", tempOutputPath, err)
+		return convertBookResult, err
 	}
 	os.MkdirAll(filepath.Join(tempOutputPath, "Images"), 0755)
-
-	//defer os.RemoveAll(strings.TrimSuffix(tempOutputPath,"source"))
 
 	if filetil.FileExists(pdfpath) && filetil.FileExists(epubpath) && filetil.FileExists(mobipath) && filetil.FileExists(docxpath) {
 		convertBookResult.EpubPath = epubpath
@@ -392,83 +576,17 @@ func (m *BookResult) Converter(sessionId string) (ConvertBookResult, error) {
 	for _, item := range docs {
 		name := strconv.Itoa(item.DocumentId)
 		fpath := filepath.Join(tempOutputPath, name+".html")
-
-		f, err := os.OpenFile(fpath, os.O_CREATE|os.O_RDWR, 0755)
+		item.Release, err = exportBody(item.Release, tempOutputPath)
 		if err != nil {
-			return convertBookResult, err
+			return convertBookResult, fmt.Errorf("处理导出文档 %d: %w", item.DocumentId, err)
 		}
 		var buf bytes.Buffer
-
 		if err := web.ExecuteViewPathTemplate(&buf, "document/export.tpl", viewPath, map[string]interface{}{"Model": m, "Lists": item, "BaseUrl": conf.BaseUrl}); err != nil {
 			return convertBookResult, err
 		}
-		html := buf.String()
-
-		if err != nil {
-
-			f.Close()
+		if err := os.WriteFile(fpath, buf.Bytes(), 0644); err != nil {
 			return convertBookResult, err
 		}
-
-		bufio := bytes.NewReader(buf.Bytes())
-
-		doc, err := goquery.NewDocumentFromReader(bufio)
-		doc.Find("img").Each(func(i int, contentSelection *goquery.Selection) {
-			if src, ok := contentSelection.Attr("src"); ok {
-				//var encodeString string
-				dstSrcString := "Images/" + filepath.Base(src)
-
-				//如果是本地路径则直接读取文件内容
-				if strings.HasPrefix(src, "/") {
-					spath := filepath.Join(conf.WorkingDirectory, src)
-					if filetil.CopyFile(spath, filepath.Join(tempOutputPath, dstSrcString)); err != nil {
-						logs.Error("复制图片失败 -> ", err, src)
-						return
-					}
-
-				} else {
-					client := &http.Client{}
-					if req, err := http.NewRequest("GET", src, nil); err == nil {
-						req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_13_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/67.0.3396.99 Safari/537.36")
-						req.Header.Set("Referer", src)
-						//10秒连接超时时间
-						client.Timeout = time.Second * 100
-
-						if resp, err := client.Do(req); err == nil {
-
-							defer resp.Body.Close()
-
-							if body, err := ioutil.ReadAll(resp.Body); err == nil {
-								//encodeString = base64.StdEncoding.EncodeToString(body)
-								if err := ioutil.WriteFile(filepath.Join(tempOutputPath, dstSrcString), body, 0755); err != nil {
-									logs.Error("下载图片失败 -> ", err, src)
-									return
-								}
-							} else {
-								logs.Error("下载图片失败 -> ", err, src)
-								return
-							}
-						} else {
-							logs.Error("下载图片失败 -> ", err, src)
-							return
-						}
-					}
-				}
-				contentSelection.SetAttr("src", dstSrcString)
-			}
-		})
-		//移除文档底部的更新信息
-		if selection := doc.Find("div.wiki-bottom").First(); selection.Size() > 0 {
-			selection.Remove()
-		}
-
-		html, err = doc.Html()
-		if err != nil {
-			f.Close()
-			return convertBookResult, err
-		}
-		f.WriteString(html)
-		f.Close()
 	}
 
 	if err := filetil.CopyFile(filepath.Join(conf.WorkingDirectory, "static", "css", "kancloud.css"), filepath.Join(tempOutputPath, "styles", "css", "kancloud.css")); err != nil {
@@ -494,7 +612,7 @@ func (m *BookResult) Converter(sessionId string) (ConvertBookResult, error) {
 
 	eBookConverter := &converter.Converter{
 		BasePath:   tempOutputPath,
-		OutputPath: filepath.Join(strings.TrimSuffix(tempOutputPath, "source"), "output"),
+		OutputPath: filepath.Join(sourceDir, "output"),
 		Config:     ebookConfig,
 		Debug:      true,
 		ProcessNum: conf.GetExportProcessNum(),
@@ -508,17 +626,9 @@ func (m *BookResult) Converter(sessionId string) (ConvertBookResult, error) {
 	}
 	logs.Info("文档转换完成：" + m.BookName)
 
-	if err := filetil.CopyFile(filepath.Join(eBookConverter.OutputPath, "output", "book.mobi"), mobipath); err != nil {
-		logs.Error("复制文档失败 -> ", filepath.Join(eBookConverter.OutputPath, "output", "book.mobi"), err)
-	}
-	if err := filetil.CopyFile(filepath.Join(eBookConverter.OutputPath, "output", "book.pdf"), pdfpath); err != nil {
-		logs.Error("复制文档失败 -> ", filepath.Join(eBookConverter.OutputPath, "output", "book.pdf"), err)
-	}
-	if err := filetil.CopyFile(filepath.Join(eBookConverter.OutputPath, "output", "book.epub"), epubpath); err != nil {
-		logs.Error("复制文档失败 -> ", filepath.Join(eBookConverter.OutputPath, "output", "book.epub"), err)
-	}
-	if err := filetil.CopyFile(filepath.Join(eBookConverter.OutputPath, "output", "book.docx"), docxpath); err != nil {
-		logs.Error("复制文档失败 -> ", filepath.Join(eBookConverter.OutputPath, "output", "book.docx"), err)
+	if err := job.publish(filepath.Join(eBookConverter.OutputPath, "output"), outputPath,
+		[]string{"book.mobi", "book.pdf", "book.epub", "book.docx"}); err != nil {
+		return convertBookResult, err
 	}
 
 	convertBookResult.MobiPath = mobipath
@@ -530,18 +640,13 @@ func (m *BookResult) Converter(sessionId string) (ConvertBookResult, error) {
 }
 
 // 导出Markdown原始文件
-func (m *BookResult) ExportMarkdown(sessionId string) (string, error) {
-	outputPath := filepath.Join(conf.WorkingDirectory, "uploads", "books", strconv.Itoa(m.BookId), "book.zip")
-
-	os.MkdirAll(filepath.Dir(outputPath), 0644)
-
-	tempOutputPath := filepath.Join(os.TempDir(), sessionId, "markdown")
-
-	defer os.RemoveAll(tempOutputPath)
+func (m *BookResult) ExportMarkdown(dir string, withDrafts bool) (string, error) {
+	outputPath := filepath.Join(dir, "book.zip")
+	tempOutputPath := filepath.Join(dir, "markdown")
 
 	bookUrl := conf.URLFor("DocumentController.Index", ":key", m.Identify) + "/"
 
-	err := exportMarkdown(tempOutputPath, 0, m.BookId, tempOutputPath, bookUrl)
+	err := exportMarkdown(tempOutputPath, 0, m.BookId, tempOutputPath, bookUrl, withDrafts)
 
 	if err != nil {
 		return "", err
@@ -555,7 +660,7 @@ func (m *BookResult) ExportMarkdown(sessionId string) (string, error) {
 }
 
 // 递归导出Markdown文档
-func exportMarkdown(p string, parentId int, bookId int, baseDir string, bookUrl string) error {
+func exportMarkdown(p string, parentId int, bookId int, baseDir string, bookUrl string, withDrafts bool) error {
 	o := orm.NewOrm()
 
 	var docs []*Document
@@ -596,14 +701,28 @@ func exportMarkdown(p string, parentId int, bookId int, baseDir string, bookUrl 
 		}
 		dirPath := filepath.Dir(docPath)
 
-		os.MkdirAll(dirPath, 0766)
-		markdown := doc.Markdown
+		if rel, err := filepath.Rel(baseDir, docPath); err != nil || !filepath.IsLocal(rel) {
+			return os.ErrInvalid
+		}
+		if err := os.MkdirAll(dirPath, 0700); err != nil {
+			return err
+		}
+		markdown := doc.PublishedMarkdown
+		legacy := !withDrafts && markdown == "" && doc.Release != ""
+		if withDrafts {
+			markdown = doc.Markdown
+		} else if legacy {
+			// 旧版本没有发布源文快照，使用 Markdown 兼容的已发布 HTML。
+			markdown = legacyMarkdown(doc.Release, baseDir, dirPath)
+		}
 		//如果当前文档不为空
-		if strings.TrimSpace(doc.Markdown) != "" {
+		if strings.TrimSpace(markdown) == "" {
+			markdown = "# " + doc.DocumentName + "\n"
+		} else if !legacy {
 			re := regexp.MustCompile(`!\[(.*?)\]\((.*?)\)`)
 
 			//处理文档中图片
-			markdown = re.ReplaceAllStringFunc(doc.Markdown, func(image string) string {
+			markdown = re.ReplaceAllStringFunc(markdown, func(image string) string {
 				images := re.FindAllSubmatch([]byte(image), -1)
 				if len(images) <= 0 || len(images[0]) < 3 {
 					return image
@@ -624,7 +743,7 @@ func exportMarkdown(p string, parentId int, bookId int, baseDir string, bookUrl 
 						}
 					}
 				} else if strings.HasPrefix(imageUrl, "/") {
-					filetil.CopyFile(filepath.Join(conf.WorkingDirectory, imageUrl), filepath.Join(baseDir, imageUrl))
+					imageUrl = markdownImage(imageUrl, baseDir, dirPath)
 				}
 
 				imageUrl = strings.Replace(strings.TrimSuffix(image, originalImageUrl+")")+imageUrl+")", "\\", "/", -1)
@@ -677,8 +796,6 @@ func exportMarkdown(p string, parentId int, bookId int, baseDir string, bookUrl 
 				return link
 
 			})
-		} else {
-			markdown = "# " + doc.DocumentName + "\n"
 		}
 		if err := ioutil.WriteFile(docPath, []byte(markdown), 0644); err != nil {
 			logs.Error("导出Markdown失败->", err)
@@ -686,7 +803,7 @@ func exportMarkdown(p string, parentId int, bookId int, baseDir string, bookUrl 
 		}
 
 		if subDocCount > 0 {
-			if err = exportMarkdown(dirPath, doc.DocumentId, bookId, baseDir, bookUrl); err != nil {
+			if err = exportMarkdown(dirPath, doc.DocumentId, bookId, baseDir, bookUrl, withDrafts); err != nil {
 				return err
 			}
 		}

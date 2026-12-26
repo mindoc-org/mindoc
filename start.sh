@@ -1,31 +1,22 @@
 #!/bin/bash
-set -eux
+set -eu
+cd /mindoc
+if [[ -d /mindoc-sync-host ]]; then
+    echo "检测到旧版 /mindoc-sync-host 挂载。请先备份旧容器 /mindoc 下的实际数据，按 README 切换为直接挂载后重试。" >&2
+    exit 1
+fi
+# Beego 在 Go 包初始化时读取会话配置，必须先准备全新站点的配置。
+if [[ ! -e conf/app.conf && ! -L conf/app.conf ]]; then
+    mkdir -p conf
+    template=conf/app.conf.example
+    if [[ ! -e "$template" && ! -L "$template" ]]; then
+        template=__default_assets__/conf/app.conf.example
+    fi
+    (umask 077; cp --no-clobber "$template" conf/app.conf)
+fi
+if [[ "${1:-}" == "reindex" ]]; then
+    exec ./mindoc_linux_amd64 "$@"
+fi
 
-# 默认资源
-if [ ! -d "/mindoc/conf" ]; then mkdir -p "/mindoc/conf" ; fi
-if [[ -z "$(ls -A -- "/mindoc/conf")" ]] ; then cp -r "/mindoc/__default_assets__/conf" "/mindoc/" ; fi
-
-if [ ! -d "/mindoc/static" ]; then mkdir -p "/mindoc/static" ; fi
-if [[ -z "$(ls -A -- "/mindoc/static")" ]] ; then cp -r "/mindoc/__default_assets__/static" "/mindoc/" ; fi
-
-if [ ! -d "/mindoc/views" ]; then mkdir -p "/mindoc/views" ; fi
-if [[ -z "$(ls -A -- "/mindoc/views")" ]] ; then cp -r "/mindoc/__default_assets__/views" "/mindoc/" ; fi
-
-if [ ! -d "/mindoc/uploads" ]; then mkdir -p "/mindoc/uploads" ; fi
-if [[ -z "$(ls -A -- "/mindoc/uploads")" ]] ; then cp -r "/mindoc/__default_assets__/uploads" "/mindoc/" ; fi
-
-# 如果配置文件不存在就复制
-cp --no-clobber /mindoc/conf/app.conf.example /mindoc/conf/app.conf
-
-# 数据库等初始化
-/mindoc/mindoc_linux_amd64 install
-
-# 运行
-/mindoc/mindoc_linux_amd64
-
-# # Debug Dockerfile
-# while [ 1 ]
-# do
-#     echo "log ..."
-#     sleep 5s
-# done
+# 同一进程先迁移资源和数据库，再启动服务。仅空库初始化管理员和示例项目。
+exec ./mindoc_linux_amd64 -bootstrap "$@"

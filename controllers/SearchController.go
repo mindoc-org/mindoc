@@ -188,6 +188,17 @@ func buildSearchResults(results []*models.ContentReverseIndexResult, words []str
 	if err != nil {
 		return nil, err
 	}
+	visible := make([]*models.Blog, 0, len(blogMap))
+	for id, blog := range blogMap {
+		if blog.BlogStatus != "public" && blog.BlogStatus != "publish" && (memberId <= 0 || blog.MemberId != memberId) {
+			delete(blogMap, id)
+			continue
+		}
+		visible = append(visible, blog)
+	}
+	if err := models.LoadLinkedReleases(visible); err != nil {
+		return nil, err
+	}
 
 	bookIds := make([]int, 0)
 	memberIds := make([]int, 0)
@@ -308,9 +319,6 @@ func buildSingleSearchResult(result *models.ContentReverseIndexResult, words []s
 		}
 
 		strippedContent := utils.StripTags(doc.Release)
-		if strippedContent == "" {
-			strippedContent = utils.StripTags(doc.Markdown)
-		}
 		item.Description = trimSearchDescription(strippedContent)
 		applySearchBoost(item, words, lowerKeyword, strings.ToLower(doc.DocumentName), strings.ToLower(strippedContent))
 		return item, true
@@ -320,7 +328,7 @@ func buildSingleSearchResult(result *models.ContentReverseIndexResult, words []s
 		return nil, false
 	}
 	blog, ok := blogMap[result.ContentId]
-	if !ok {
+	if !ok || blog.MissingDocument {
 		return nil, false
 	}
 
@@ -344,9 +352,6 @@ func buildSingleSearchResult(result *models.ContentReverseIndexResult, words []s
 	}
 
 	strippedContent := utils.StripTags(blog.BlogRelease)
-	if strippedContent == "" {
-		strippedContent = utils.StripTags(blog.BlogContent)
-	}
 	description := blog.BlogExcerpt
 	if description == "" {
 		description = strippedContent

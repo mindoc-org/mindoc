@@ -19,6 +19,7 @@ type DocumentTree struct {
 	Identify     string                 `json:"identify"`
 	BookIdentify string                 `json:"-"`
 	Version      int64                  `json:"version"`
+	ViewCount    int                    `json:"-"`
 	State        *DocumentSelected      `json:"-"`
 	AAttrs       map[string]interface{} `json:"a_attr"`
 	Children     []*DocumentTree        `json:"children"`
@@ -102,7 +103,7 @@ func (item *Document) FindDocumentTree2(bookId int) ([]*DocumentTree, error) {
 	count, err := o.QueryTable(item).Filter("book_id", bookId).
 		OrderBy("order_sort", "document_id").
 		Limit(math.MaxInt32).
-		All(&docs, "document_id", "version", "document_name", "parent_id", "identify", "is_open")
+		All(&docs, "document_id", "version", "document_name", "parent_id", "identify", "is_open", "view_count")
 
 	if err != nil {
 		return trees, err
@@ -129,6 +130,7 @@ func (item *Document) FindDocumentTree2(bookId int) ([]*DocumentTree, error) {
 		tree.DocumentId = item.DocumentId
 		tree.Identify = item.Identify
 		tree.Version = item.Version
+		tree.ViewCount = item.ViewCount
 		tree.BookIdentify = book.Identify
 		// if item.ParentId > 0 {
 		tree.ParentId = item.ParentId

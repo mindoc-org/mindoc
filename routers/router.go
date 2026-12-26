@@ -271,6 +271,10 @@ func init() {
 	web.Router("/items", &controllers.ItemsetsController{}, "get:Index")
 	web.Router("/items/:key", &controllers.ItemsetsController{}, "get:List")
 
+}
+
+// RegisterConfiguredRoutes runs after startup has loaded the site's actual configuration.
+func RegisterConfiguredRoutes() {
 	if web.AppConfig.DefaultBool("enable_mcp_server", false) {
 		mcpServer := mcp.NewMCPServer()
 		web.Any("/mcp/*", func(ctx *context.Context) {
