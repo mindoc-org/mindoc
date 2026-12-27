@@ -151,6 +151,13 @@ func TestImportAndResetTransactions(t *testing.T) {
 	exec("DELETE FROM md_dingtalk_accounts")
 	before, err := NewMember().Find(m.MemberId)
 	must(err)
+	if _, err := NewMember().Login(before.Account, "wrong"); !errors.Is(err, ErrorMemberPasswordError) {
+		t.Fatal("accepted wrong password before migration", err)
+	}
+	must(db.QueryRow("SELECT password FROM md_members").Scan(&password))
+	if password != before.Password {
+		t.Fatal("failed login modified the legacy credential")
+	}
 	// A failed proof insert must not strand old sessions with an upgraded password.
 	exec("CREATE TRIGGER stop_proof BEFORE INSERT ON md_member_token WHEN NEW.token LIKE 'session:%' BEGIN SELECT RAISE(ABORT,'no proof'); END")
 	if _, err := NewMember().Login(before.Account, "123456"); err == nil {
@@ -173,7 +180,7 @@ func TestImportAndResetTransactions(t *testing.T) {
 	}
 	current, err := NewMember().Find(m.MemberId)
 	must(err)
-	if current.Password == before.Password || !current.AcceptsSession(*before) {
+	if !strings.HasPrefix(current.Password, "$argon2id$") || current.Password == before.Password || !current.AcceptsSession(*before) {
 		t.Fatal("migration revoked active session")
 	}
 	var countProofs int
@@ -183,6 +190,16 @@ func TestImportAndResetTransactions(t *testing.T) {
 		if countProofs != want {
 			t.Fatalf("expected %d proofs, got %d", want, countProofs)
 		}
+	}
+	proofCount(1)
+	// Repeat logins must use the upgraded credential without reissuing the proof.
+	if _, err := NewMember().Login(before.Account, "wrong"); !errors.Is(err, ErrorMemberPasswordError) {
+		t.Fatal("accepted wrong password after migration", err)
+	}
+	again, err := NewMember().Login(before.Account, "123456")
+	must(err)
+	if again.Password != current.Password || !again.AcceptsSession(*before) {
+		t.Fatal("repeat login rewrote migrated credential")
 	}
 	proofCount(1)
 	wrong := *before

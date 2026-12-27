@@ -210,6 +210,42 @@ func TestDocumentLifecycle(t *testing.T) {
 		t.Error("legacy password not migrated")
 	}
 	request("/manager", nil, 200)
+	for raw, want := range map[string]string{
+		"/docs/mindoc/1?view=full#part": "/docs/mindoc/1?view=full#part",
+		base + "/manager":               "/manager",
+		"//other.example/":              "/",
+		"/%09/other.example/":           "/",
+		"https://other.example/":        "/",
+	} {
+		resp, err := client.Get(base + "/login?url=" + url.QueryEscape(raw))
+		check(t, err)
+		resp.Body.Close()
+		loc, err := resp.Location()
+		check(t, err)
+		if resp.StatusCode != 302 || loc.String() != base+want {
+			t.Errorf("login return %q: got %s", raw, loc)
+		}
+	}
+	var upload bytes.Buffer
+	form := multipart.NewWriter(&upload)
+	check(t, form.WriteField("identify", "mindoc"))
+	check(t, form.WriteField("doc_id", "1"))
+	part, err := form.CreateFormFile("editormd-image-file", "中文图片.png")
+	check(t, err)
+	_, err = part.Write([]byte("image bytes"))
+	check(t, err)
+	check(t, form.Close())
+	response, err := client.Post(base+"/api/upload", form.FormDataContentType(), &upload)
+	check(t, err)
+	var uploaded struct {
+		Success int
+		URL     string
+	}
+	check(t, json.NewDecoder(response.Body).Decode(&uploaded))
+	response.Body.Close()
+	if uploaded.Success != 1 || !strings.HasPrefix(uploaded.URL, "/uploads/mindoc/images/m_") || request(uploaded.URL, nil, 200) != "image bytes" {
+		t.Fatalf("editor upload unavailable: %+v", uploaded)
+	}
 	post("/setting", url.Values{"email": {"user@example.org\r\ninvalid"}}, 601)
 	post("/manager/users/edit/1", url.Values{"email": {"user@example.org,other@example.org"}}, 6004)
 	// Let startup indexing and subsequent asynchronous updates finish before

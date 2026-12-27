@@ -369,7 +369,12 @@ type loginResponse struct {
 
 func requestLogin(endpoint, mode, secret, account, password string) (*loginResponse, error) {
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || strings.TrimSpace(secret) == "" {
+		return nil, ErrMemberAuthMethodInvalid
+	}
+	// Keep tenant/routing parameters, but never send conflicting versions of signed fields.
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil || query.Has("account") || query.Has("password") || query.Has("time") || query.Has("sn") {
 		return nil, ErrMemberAuthMethodInvalid
 	}
 	val := url.Values{
@@ -379,7 +384,7 @@ func requestLogin(endpoint, mode, secret, account, password string) (*loginRespo
 	}
 	switch mode {
 	case "hmac-sha256":
-		if secret == "" || u.Scheme != "https" {
+		if u.Scheme != "https" {
 			return nil, ErrMemberAuthMethodInvalid
 		}
 		mac := hmac.New(sha256.New, []byte(secret))
@@ -393,7 +398,13 @@ func requestLogin(endpoint, mode, secret, account, password string) (*loginRespo
 		return nil, ErrMemberAuthMethodInvalid
 	}
 	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.PostForm(endpoint, val)
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(val.Encode()))
+	if err != nil {
+		return nil, ErrMemberAuthMethodInvalid
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Cache-Control", "no-store")
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, ErrHTTPServerFail
 	}

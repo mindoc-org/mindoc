@@ -156,7 +156,7 @@ ldap_filter="${MINDOC_LDAP_FILTER||objectClass=posixAccount}"
 
 ############# HTTP自定义接口登录 ################
 http_login_url=
-#新接口使用 HTTPS，旧接口可显式设置 legacy
+#两种模式都须设置独立的非空密钥。新接口使用 HTTPS，旧接口可显式设置 legacy
 http_login_sign=hmac-sha256
 http_login_secret=
 ##################################

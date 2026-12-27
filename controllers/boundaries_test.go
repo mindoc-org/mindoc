@@ -15,6 +15,8 @@ func TestLoginReturnURL(t *testing.T) {
 		"/":                                 "/",
 		"/wiki/docs/guide?q=a%2Bb#part":     "/wiki/docs/guide?q=a%2Bb#part",
 		"https://DOCS.example:8443/wiki/文章": "/wiki/%E6%96%87%E7%AB%A0",
+		"/?q=https%3A%2F%2Fexample.org":     "/?q=https%3A%2F%2Fexample.org",
+		"/docs/%00page":                     "",
 		"/docs/a%2Fb":                       "/docs/a%2Fb",
 		"https://other.example/wiki":        "",
 		"https://docs.example:8443@other.example/wiki": "",

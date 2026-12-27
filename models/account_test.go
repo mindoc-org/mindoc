@@ -5,9 +5,11 @@ import (
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -67,6 +69,50 @@ func TestHTTPLoginCompatibility(t *testing.T) {
 			t.Fatal(mode, err)
 		}
 	}
+}
+
+func TestLegacyLoginRequests(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.Header.Get("Cache-Control") != "no-store" || r.URL.RawQuery != "tenant=docs" {
+			t.Errorf("unexpected login request method, cache policy or query")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+			return
+		}
+		name := r.PostForm.Get("account")
+		sn := r.PostForm.Get("sn")
+		r.PostForm.Del("sn")
+		sum := md5.Sum([]byte(r.PostForm.Encode() + "legacy-secret"))
+		if sn != hex.EncodeToString(sum[:]) || r.PostForm.Get("password") != name+" 中文&+" {
+			t.Error("request identity or signature mismatch")
+		}
+		fmt.Fprintf(w, `{"errcode":200,"real_name":%q}`, name)
+	}))
+	defer server.Close()
+	for _, secret := range []string{"", "  "} {
+		if _, err := requestLogin(server.URL, "legacy", secret, "test", "pass"); err != ErrMemberAuthMethodInvalid {
+			t.Errorf("empty shared secret: %v", err)
+		}
+	}
+	for _, key := range []string{"account", "password", "time", "sn"} {
+		if _, err := requestLogin(server.URL+"?"+key+"=other", "legacy", "legacy-secret", "test", "pass"); err != ErrMemberAuthMethodInvalid {
+			t.Errorf("conflicting query field %s: %v", key, err)
+		}
+	}
+	var wg sync.WaitGroup
+	for i := range 12 {
+		wg.Go(func() {
+			account := fmt.Sprintf("user%d", i)
+			result, err := requestLogin(server.URL+"?tenant=docs", "legacy", "legacy-secret", account, account+" 中文&+")
+			if err != nil || result.RealName != account {
+				t.Errorf("login response mismatch for %s: %v", account, err)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestSignedLogin(t *testing.T) {

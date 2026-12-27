@@ -59,7 +59,9 @@ func resetSiteURL() string {
 	return strings.TrimRight(u.String(), "/")
 }
 
-// 登录返回地址只输出以单个斜杠开始的站内路径。绝对地址须与当前站点同源。
+// 只允许以单个斜杠开始的站内路径，排除反斜杠和控制字符。
+var localReturnPath = regexp.MustCompile(`^/([^/\\[:cntrl:]][^\\[:cntrl:]]*)?$`)
+
 func localReturnURL(raw, host string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.User != nil || u.Opaque != "" {
@@ -70,7 +72,7 @@ func localReturnURL(raw, host string) string {
 			return ""
 		}
 	}
-	if !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") || strings.ContainsAny(u.Path, "\\\r\n\t") {
+	if !localReturnPath.MatchString(u.Path) {
 		return ""
 	}
 	target := u.RequestURI()
@@ -78,10 +80,10 @@ func localReturnURL(raw, host string) string {
 		target += "#" + u.EscapedFragment()
 	}
 	// 校验实际返回的编码路径，防止编码过的首斜杠变成相对地址。
-	if !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") || strings.HasPrefix(target, "/\\") {
-		return ""
+	if localReturnPath.MatchString(target) {
+		return target
 	}
-	return target
+	return ""
 }
 
 func (c *AccountController) referer() string {
