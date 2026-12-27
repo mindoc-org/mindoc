@@ -297,6 +297,13 @@ test('HTML import preserves link and picture boundaries, including quoted titles
   assert.equal(md, '[文档](docs/中文%20\\(a\\)%5Cb "a\\\\\\"b") ![a\\]b](a%20\\(b\\).png)')
 })
 
+test('Markdown destinations preserve existing escapes and encode literal backslashes', async t => {
+  const page = await openPage(t, '<script src="/static/turndown/turndown.js"></script><script src="/static/js/html-to-markdown.js"></script>')
+  const md = await page.evaluate(() => new HtmlToMarkdownConverter().convertToMarkdown(
+    '<a href="a\\\\(b)%20c\\">link</a> <img alt="img" src="a\\(b)\\x.png">'))
+  assert.equal(md, '[link](a%5C%5C\\(b\\)%20c%5C) ![img](a%5C\\(b\\)%5Cx.png)')
+})
+
 test('tooltips stay plain text, large code blocks keep the complete source', async t => {
   const page = await openPage(t, '<script src="/static/jquery/1.12.4/jquery.min.js"></script>' +
     '<script src="/static/bootstrap/js/bootstrap.min.js"></script><button data-toggle="tooltip" data-html="true" title="&lt;b&gt;正文&lt;/b&gt;">tip</button>' +

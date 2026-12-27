@@ -59,15 +59,33 @@ func resetSiteURL() string {
 	return strings.TrimRight(u.String(), "/")
 }
 
-func (c *AccountController) referer() string {
-	raw := c.GetString("url")
+// 登录返回地址只输出以单个斜杠开始的站内路径。绝对地址须与当前站点同源。
+func localReturnURL(raw, host string) string {
 	u, err := url.Parse(raw)
-	if err == nil && u.User == nil && ((u.Host == "" && u.Scheme == "") || (strings.EqualFold(u.Host, c.Ctx.Request.Host) && (u.Scheme == "http" || u.Scheme == "https"))) &&
-		strings.HasPrefix(u.Path, "/") && !strings.HasPrefix(u.Path, "//") && !strings.ContainsAny(u.Path, "\\\r\n") {
-		target := u.RequestURI()
-		if u.Fragment != "" {
-			target += "#" + u.EscapedFragment()
+	if err != nil || u.User != nil || u.Opaque != "" {
+		return ""
+	}
+	if u.Host != "" || u.Scheme != "" {
+		if (u.Scheme != "http" && u.Scheme != "https") || !strings.EqualFold(host, u.Host) {
+			return ""
 		}
+	}
+	if !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") || strings.ContainsAny(u.Path, "\\\r\n\t") {
+		return ""
+	}
+	target := u.RequestURI()
+	if u.Fragment != "" {
+		target += "#" + u.EscapedFragment()
+	}
+	// 校验实际返回的编码路径，防止编码过的首斜杠变成相对地址。
+	if !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") || strings.HasPrefix(target, "/\\") {
+		return ""
+	}
+	return target
+}
+
+func (c *AccountController) referer() string {
+	if target := localReturnURL(c.GetString("url"), c.Ctx.Request.Host); target != "" {
 		return target
 	}
 	return conf.URLForNotHost("HomeController.Index")

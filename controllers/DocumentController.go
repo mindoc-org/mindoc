@@ -494,16 +494,16 @@ func (c *DocumentController) Create() {
 	}
 }
 
-func saveUpload(header *multipart.FileHeader, path string) error {
+func saveUpload(root *os.Root, header *multipart.FileHeader, path string) error {
 	src, err := header.Open()
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := root.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
-	dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	dst, err := root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
 		return err
 	}
@@ -512,7 +512,7 @@ func saveUpload(header *multipart.FileHeader, path string) error {
 		err = closeErr
 	}
 	if err != nil {
-		os.Remove(path)
+		root.Remove(path)
 	}
 	return err
 }
@@ -585,6 +585,18 @@ func (c *DocumentController) Upload() {
 		}
 	}
 
+	// 上传根目录本身可以是部署挂载点。目录创建、文件写入和失败清理都限制在该目录内。
+	uploadDir := conf.WorkingDir("uploads")
+	if err := os.MkdirAll(uploadDir, 0755); err != nil {
+		logs.Error("创建上传目录失败 -> ", err)
+		c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
+	}
+	root, err := os.OpenRoot(uploadDir)
+	if err != nil {
+		logs.Error("打开上传目录失败 -> ", err)
+		c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
+	}
+	defer root.Close()
 	result2 := []map[string]interface{}{}
 	var result map[string]interface{}
 	for i := range files {
@@ -605,7 +617,6 @@ func (c *DocumentController) Upload() {
 		}
 
 		fileName := "m_" + rand.Text() + "_r"
-		filePath := filepath.Join(conf.WorkingDirectory, "uploads", identify)
 
 		//将图片和文件分开存放
 		attachment := models.NewAttachment()
@@ -621,29 +632,25 @@ func (c *DocumentController) Upload() {
 			attachment.ResourceType = "file"
 		}
 
-		filePath = strategy.GetFilePath(filePath, fileName, ext)
+		relative := strategy.GetFilePath(identify, fileName, ext)
 
-		if err := saveUpload(files[i], filePath); err != nil {
+		if err := saveUpload(root, files[i], relative); err != nil {
 			logs.Error("保存文件失败 -> ", err)
 			c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
 			return
 		}
 
 		attachment.BookId = bookId
-		// attachment.FileName = moreFile.Filename
 		attachment.FileName = files[i].Filename
 		attachment.CreateAt = c.Member.MemberId
 		attachment.FileExt = ext
-		attachment.FilePath = strings.TrimPrefix(filePath, conf.WorkingDirectory)
+		attachment.FilePath = string(filepath.Separator) + filepath.Join("uploads", relative)
 		attachment.DocumentId = docId
 
 		attachment.FileSize = float64(files[i].Size)
 
 		if filetil.IsImageExt(files[i].Filename) || filetil.IsVideoExt(files[i].Filename) {
-			attachment.HttpPath = "/" + strings.Replace(strings.TrimPrefix(filePath, conf.WorkingDirectory), "\\", "/", -1)
-			if strings.HasPrefix(attachment.HttpPath, "//") {
-				attachment.HttpPath = conf.URLForWithCdnImage(string(attachment.HttpPath[1:]))
-			}
+			attachment.HttpPath = conf.URLForWithCdnImage(filepath.ToSlash(attachment.FilePath))
 
 			isAttach = false
 		}
@@ -651,7 +658,7 @@ func (c *DocumentController) Upload() {
 		err := attachment.Insert()
 
 		if err != nil {
-			os.Remove(filePath)
+			root.Remove(relative)
 			logs.Error("文件保存失败 ->", err)
 			c.JsonResult(6006, i18n.Tr(c.Lang, "message.failed"))
 		}

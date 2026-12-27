@@ -2,6 +2,7 @@ package integration
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"database/sql"
 	"encoding/gob"
@@ -24,6 +25,35 @@ import (
 	"github.com/mindoc-org/mindoc/models"
 	"github.com/mindoc-org/mindoc/utils"
 )
+
+// Beego rewrites the file session in a deferred handler, after it may have sent
+// the complete response body. Wait for the server's TCP EOF before killing it.
+// A Content-Length limited response body alone cannot provide this guarantee.
+func finishManagerRequest(t *testing.T, addr string, jar http.CookieJar) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/manager", nil)
+	check(t, err)
+	req.Close = true
+	for _, cookie := range jar.Cookies(req.URL) {
+		req.AddCookie(cookie)
+	}
+	conn, err := net.DialTimeout("tcp4", addr, 10*time.Second)
+	check(t, err)
+	defer conn.Close()
+	check(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+	check(t, req.Write(conn))
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, req)
+	check(t, err)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("final /manager: %d", resp.StatusCode)
+	}
+	_, err = io.Copy(io.Discard, resp.Body)
+	check(t, err)
+	check(t, resp.Body.Close())
+	_, err = io.Copy(io.Discard, reader)
+	check(t, err)
+}
 
 // Fixtures come from a clean v2.3.0 (9f5f454) release installation.
 // Do not seed with today's models: even unintended DDL would then look idempotent.
@@ -158,7 +188,6 @@ func testV230Startup(t *testing.T, binary, prefix string) {
 		}
 		if old {
 			login()
-			request("/manager", nil)
 			u, err := url.Parse("http://" + addr)
 			check(t, err)
 			// Carry only the real server session, never a remember-me cookie.
@@ -178,6 +207,7 @@ func testV230Startup(t *testing.T, binary, prefix string) {
 				t.Fatal("v2.3.0 did not create a session")
 			}
 			client.Jar = sessionJar
+			finishManagerRequest(t, addr, client.Jar)
 			return
 		}
 		if first {
@@ -241,6 +271,7 @@ func testV230Startup(t *testing.T, binary, prefix string) {
 				t.Fatalf("incorrect runtime scripts under %s", path)
 			}
 		}
+		finishManagerRequest(t, addr, client.Jar)
 		if version() != before {
 			t.Fatal("complete v2.3.0 site required DDL")
 		}

@@ -333,9 +333,11 @@ var TurndownService = (function () {
 
     // Escape literal backslashes along with Markdown delimiters in a single pass.
     function linkDestination (value) {
-        return value.replace(/[\u0000-\u0020<>"\\]/g, function (ch) {
+        return value.replace(/[\u0000-\u0020<>"\\()]/g, function (ch) {
+            if (ch === '\\') return '%5C'
+            if (ch === '(' || ch === ')') return '\\' + ch
             return encodeURIComponent(ch)
-        }).replace(/[()]/g, '\\$&')
+        })
     }
 
     function linkTitle (node) {
