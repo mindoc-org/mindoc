@@ -417,7 +417,7 @@ func (c *AccountController) Auth2BindAccount() {
 		c.JsonResult(500, "开启事务时出错: ", err.Error())
 		return
 	}
-	if err := flow.Consume(o); err != nil {
+	if err := flow.ConsumeForMember(o, member); err != nil {
 		o.Rollback()
 		c.JsonResult(400, "请求错误, 请从首页重新登录")
 		return
@@ -485,11 +485,6 @@ func (c *AccountController) Auth2AutoAccount() {
 	}
 
 	defer o.RollbackUnlessCommit()
-	if err := flow.Consume(o); err != nil {
-		o.Rollback()
-		c.JsonResult(400, "请求错误, 请从首页重新登录")
-		return
-	}
 	member.Account = userInfo.UserId
 	member.RealName = userInfo.Name
 	// No shared default password. Local access requires a verified reset.
@@ -509,6 +504,11 @@ func (c *AccountController) Auth2AutoAccount() {
 		return
 	}
 
+	if err := flow.Consume(o); err != nil {
+		o.Rollback()
+		c.JsonResult(400, "请求错误, 请从首页重新登录")
+		return
+	}
 	account, err := c.getAuth2Account()
 	if err != nil {
 		logs.Error("获取Auth2用户失败 ->", err)

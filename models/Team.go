@@ -45,7 +45,7 @@ func (t *Team) First(id int, cols ...string) (*Team, error) {
 		return nil, orm.ErrNoRows
 	}
 	o := orm.NewOrm()
-	err := o.QueryTable(t.TableNameWithPrefix()).Filter("team_id", id).One(t, cols...)
+	err := o.QueryTable(t).Filter("team_id", id).One(t, cols...)
 
 	if err != nil {
 		logs.Error("查询团队失败 ->", id, err)
@@ -67,7 +67,7 @@ func (t *Team) Delete(id int) (err error) {
 		logs.Error("开启事物时出错 ->", err)
 		return
 	}
-	_, err = o.QueryTable(t.TableNameWithPrefix()).Filter("team_id", id).Delete()
+	_, err = o.QueryTable(t).Filter("team_id", id).Delete()
 
 	if err != nil {
 		logs.Error("删除团队时出错 ->", err)
@@ -75,7 +75,7 @@ func (t *Team) Delete(id int) (err error) {
 		return
 	}
 
-	_, err = o.Raw("delete from md_team_member where team_id=?;", id).Exec()
+	_, err = o.Raw("delete from " + siteTable("team_member") + " where team_id=?;", id).Exec()
 
 	if err != nil {
 		logs.Error("删除团队成员时出错 ->", err)
@@ -83,7 +83,7 @@ func (t *Team) Delete(id int) (err error) {
 		return
 	}
 
-	_, err = o.Raw("delete from md_team_relationship where team_id=?;", id).Exec()
+	_, err = o.Raw("delete from " + siteTable("team_relationship") + " where team_id=?;", id).Exec()
 
 	if err != nil {
 		logs.Error("删除团队项目时出错 ->", err)
@@ -101,13 +101,13 @@ func (t *Team) FindToPager(pageIndex, pageSize int) (list []*Team, totalCount in
 
 	offset := (pageIndex - 1) * pageSize
 
-	_, err = o.QueryTable(t.TableNameWithPrefix()).OrderBy("-team_id").Offset(offset).Limit(pageSize).All(&list)
+	_, err = o.QueryTable(t).OrderBy("-team_id").Offset(offset).Limit(pageSize).All(&list)
 
 	if err != nil {
 		return
 	}
 
-	c, err := o.QueryTable(t.TableNameWithPrefix()).Count()
+	c, err := o.QueryTable(t).Count()
 	if err != nil {
 		return
 	}
@@ -130,10 +130,10 @@ func (t *Team) Include() {
 			t.MemberName = member.Account
 		}
 	}
-	if c, err := o.QueryTable(NewTeamRelationship().TableNameWithPrefix()).Filter("team_id", t.TeamId).Count(); err == nil {
+	if c, err := o.QueryTable(NewTeamRelationship()).Filter("team_id", t.TeamId).Count(); err == nil {
 		t.BookCount = int(c)
 	}
-	if c, err := o.QueryTable(NewTeamMember().TableNameWithPrefix()).Filter("team_id", t.TeamId).Count(); err == nil {
+	if c, err := o.QueryTable(NewTeamMember()).Filter("team_id", t.TeamId).Count(); err == nil {
 		t.MemberCount = int(c)
 	}
 }
@@ -146,7 +146,7 @@ func (t *Team) Save(cols ...string) (err error) {
 
 	o := orm.NewOrm()
 
-	if t.TeamId <= 0 && o.QueryTable(t.TableNameWithPrefix()).Filter("team_name", t.TeamName).Exist() {
+	if t.TeamId <= 0 && o.QueryTable(t).Filter("team_name", t.TeamName).Exist() {
 		return errors.New("团队名称已存在")
 	}
 	if t.TeamId <= 0 {

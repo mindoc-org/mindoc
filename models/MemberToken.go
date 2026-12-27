@@ -52,7 +52,7 @@ func (m *MemberToken) InsertOrUpdate() (*MemberToken, error) {
 func (m *MemberToken) FindByFieldFirst(field string, value interface{}) (*MemberToken, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter(field, value).OrderBy("-token_id").One(m)
+	err := o.QueryTable(m).Filter(field, value).OrderBy("-token_id").One(m)
 
 	return m, err
 }
@@ -63,14 +63,14 @@ var ErrResetLimit = errors.New("password reset request limit reached")
 // SQLite writer lock before reading the quota, including across instances.
 func (m *MemberToken) IssueReset(limit int) error {
 	return withCommittedTx(orm.NewOrm(), func(tx orm.TxOrmer) error {
-		if err := lockResetMember(tx, m.MemberId); err != nil {
+		if err := lockMember(tx, m.MemberId); err != nil {
 			return err
 		}
 		if err := tx.QueryTable(NewMember()).Filter("member_id", m.MemberId).Filter("email", m.Email).
 			Filter("status", 0).Filter("auth_method", conf.AuthMethodLocal).One(&Member{}, "member_id"); err != nil {
 			return err
 		}
-		count, err := tx.QueryTable(m).Filter("email", m.Email).Filter("send_time__gte", time.Now().Add(-time.Hour)).Count()
+		count, err := m.recentResetCount(tx, time.Now())
 		if err != nil {
 			return err
 		}
@@ -82,7 +82,33 @@ func (m *MemberToken) IssueReset(limit int) error {
 	})
 }
 
-func lockResetMember(tx orm.TxOrmer, id int) error {
+func (m *MemberToken) recentResetCount(tx orm.TxOrmer, now time.Time) (int64, error) {
+	if tx.Driver().Type() != orm.DRMySQL {
+		return tx.QueryTable(m).Filter("email", m.Email).Filter("send_time__gte", now.Add(-time.Hour)).Count()
+	}
+	// Existing DATETIME records and new inserts use the driver's DSN loc.
+	// A time.Time filter would instead be converted to Beego's detected DB zone.
+	table, err := quotedTable(m.TableNameWithPrefix())
+	if err != nil {
+		return 0, err
+	}
+	var count int64
+	err = tx.Raw("SELECT COUNT(*) FROM "+table+" WHERE email=? AND send_time>=?", m.Email, mysqlResetCutoff(now, orm.DefaultTimeLoc)).QueryRow(&count)
+	return count, err
+}
+
+func mysqlResetCutoff(now time.Time, loc *time.Location) string {
+	start := now.Add(-time.Hour).In(loc)
+	since := start.Format(time.DateTime)
+	// A repeated hour has no offset in DATETIME. Include both occurrences
+	// rather than dropping messages sent just after the clocks moved back.
+	if _, change := start.ZoneBounds(); !change.IsZero() && !change.After(now) {
+		since = min(since, change.Format(time.DateTime))
+	}
+	return since
+}
+
+func lockMember(tx orm.TxOrmer, id int) error {
 	table, err := quotedTable(NewMember().TableNameWithPrefix())
 	if err != nil {
 		return err
@@ -96,13 +122,19 @@ func lockResetMember(tx orm.TxOrmer, id int) error {
 func revokeResetLinks(tx orm.TxOrmer, id int) error {
 	_, err := tx.QueryTable(NewMemberToken()).Filter("member_id", id).Filter("is_valid", false).
 		Update(orm.Params{"is_valid": true, "valid_time": time.Now()})
+	if err != nil {
+		return err
+	}
+	// Explicit password changes retire any transparent migration proof.
+	_, err = tx.QueryTable(NewMemberToken()).Filter("member_id", id).Filter("email", "").
+		Filter("is_valid", true).Filter("token__startswith", "session:").Delete()
 	return err
 }
 
 var ErrResetExpired = errors.New("password reset link expired")
 
 func (m *MemberToken) CanReset(token, email string, minutes int, now time.Time) bool {
-	return token != "" && m.Token == token && strings.EqualFold(m.Email, email) &&
+	return m.Email != "" && token != "" && m.Token == token && strings.EqualFold(m.Email, email) &&
 		!m.IsValid && m.ValidTime.IsZero() && !now.Before(m.SendTime) &&
 		now.Before(m.SendTime.Add(time.Duration(minutes)*time.Minute))
 }
@@ -110,7 +142,7 @@ func (m *MemberToken) CanReset(token, email string, minutes int, now time.Time) 
 // Consume the link and change only the still-active local account it was issued for.
 func (m *MemberToken) ResetPassword(digest string, minutes int) error {
 	return withCommittedTx(orm.NewOrm(), func(tx orm.TxOrmer) error {
-		if err := lockResetMember(tx, m.MemberId); err != nil {
+		if err := lockMember(tx, m.MemberId); err != nil {
 			return err
 		}
 		now := time.Now()
@@ -127,7 +159,7 @@ func (m *MemberToken) ResetPassword(digest string, minutes int) error {
 			return ErrResetExpired
 		}
 		n, err = tx.QueryTable(NewMember()).Filter("member_id", m.MemberId).Filter("email", m.Email).
-			Filter("status", 0).Filter("auth_method", conf.AuthMethodLocal).Update(orm.Params{"password": digest, "session_migration": ""})
+			Filter("status", 0).Filter("auth_method", conf.AuthMethodLocal).Update(orm.Params{"password": digest})
 		if err != nil {
 			return err
 		}

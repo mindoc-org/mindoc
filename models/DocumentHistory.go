@@ -54,7 +54,7 @@ func NewDocumentHistory() *DocumentHistory {
 }
 func (m *DocumentHistory) Find(id int) (*DocumentHistory, error) {
 	o := orm.NewOrm()
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("history_id", id).One(m)
+	err := o.QueryTable(m).Filter("history_id", id).One(m)
 
 	return m, err
 }
@@ -63,7 +63,7 @@ func (m *DocumentHistory) Find(id int) (*DocumentHistory, error) {
 func (m *DocumentHistory) Clear(docId int) error {
 	o := orm.NewOrm()
 
-	_, err := o.Raw("DELETE md_document_history WHERE document_id = ?", docId).Exec()
+	_, err := o.Raw("DELETE FROM " + siteTable("document_history") + " WHERE document_id = ?", docId).Exec()
 
 	return err
 }
@@ -72,7 +72,7 @@ func (m *DocumentHistory) Clear(docId int) error {
 func (m *DocumentHistory) Delete(historyId, docId int) error {
 	o := orm.NewOrm()
 
-	_, err := o.QueryTable(m.TableNameWithPrefix()).Filter("history_id", historyId).Filter("document_id", docId).Delete()
+	_, err := o.QueryTable(m).Filter("history_id", historyId).Filter("document_id", docId).Delete()
 
 	return err
 }
@@ -81,7 +81,7 @@ func (m *DocumentHistory) Delete(historyId, docId int) error {
 func (m *DocumentHistory) Restore(historyId, docId, uid int) error {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("history_id", historyId).Filter("document_id", docId).One(m)
+	err := o.QueryTable(m).Filter("history_id", historyId).Filter("document_id", docId).One(m)
 
 	if err != nil {
 		return err
@@ -147,13 +147,13 @@ func (m *DocumentHistory) InsertOrUpdate() (history *DocumentHistory, err error)
 			if doc, e := NewDocument().Find(m.DocumentId); e == nil {
 				if book, e := NewBook().Find(doc.BookId); e == nil && book.HistoryCount > 0 {
 					//如果已存在的历史记录大于指定的记录，则清除旧记录
-					if c, e := o.QueryTable(m.TableNameWithPrefix()).Filter("document_id", doc.DocumentId).Count(); e == nil && c > int64(book.HistoryCount) {
+					if c, e := o.QueryTable(m).Filter("document_id", doc.DocumentId).Count(); e == nil && c > int64(book.HistoryCount) {
 
 						count := c - int64(book.HistoryCount)
 						logs.Info("需要删除的历史文档数量：", count)
 						var lists []DocumentHistory
 
-						if _, e := o.QueryTable(m.TableNameWithPrefix()).Filter("document_id", doc.DocumentId).OrderBy("history_id").Limit(count).All(&lists, "history_id"); e == nil {
+						if _, e := o.QueryTable(m).Filter("document_id", doc.DocumentId).OrderBy("history_id").Limit(count).All(&lists, "history_id"); e == nil {
 							for _, d := range lists {
 								o.Delete(&d)
 							}
@@ -179,9 +179,9 @@ func (m *DocumentHistory) FindToPager(docId, pageIndex, pageSize int) (docs []*D
 	totalCount = 0
 
 	sql := `SELECT history.*,m1.account,m2.account as modify_name
-FROM md_document_history AS history
-LEFT JOIN md_members AS m1 ON history.member_id = m1.member_id
-LEFT JOIN md_members AS m2 ON history.modify_at = m2.member_id
+FROM ` + siteTable("document_history") + ` AS history
+LEFT JOIN ` + siteTable("members") + ` AS m1 ON history.member_id = m1.member_id
+LEFT JOIN ` + siteTable("members") + ` AS m2 ON history.modify_at = m2.member_id
 WHERE history.document_id = ? ORDER BY history.history_id DESC limit ? offset ?;`
 
 	_, err = o.Raw(sql, docId, pageSize, offset).QueryRows(&docs)
@@ -190,7 +190,7 @@ WHERE history.document_id = ? ORDER BY history.history_id DESC limit ? offset ?;
 		return
 	}
 	var count int64
-	count, err = o.QueryTable(m.TableNameWithPrefix()).Filter("document_id", docId).Count()
+	count, err = o.QueryTable(m).Filter("document_id", docId).Count()
 
 	if err != nil {
 		return

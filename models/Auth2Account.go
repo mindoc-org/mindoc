@@ -57,7 +57,7 @@ func (m *WorkWeixinAccount) ExistedMember(workweixin_user_id string) (*Member, e
 	o := orm.NewOrm()
 	account := NewWorkWeixinAccount()
 	member := NewMember()
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("workweixin_user_id", workweixin_user_id).One(account)
+	err := o.QueryTable(m).Filter("workweixin_user_id", workweixin_user_id).One(account)
 	if err != nil {
 		return member, err
 	}
@@ -78,7 +78,7 @@ func (m *WorkWeixinAccount) ExistedMember(workweixin_user_id string) (*Member, e
 // AddBind 添加一个用户.
 func (m *WorkWeixinAccount) AddBind(o orm.TxOrmer, userInfo auth2.UserInfo, member *Member) error {
 	tmpM := NewWorkWeixinAccount()
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("workweixin_user_id", userInfo.UserId).One(tmpM)
+	err := o.QueryTable(m).Filter("workweixin_user_id", userInfo.UserId).One(tmpM)
 	if err == nil {
 		if tmpM.MemberId == member.MemberId {
 			return nil
@@ -92,7 +92,7 @@ func (m *WorkWeixinAccount) AddBind(o orm.TxOrmer, userInfo auth2.UserInfo, memb
 	m.MemberId = member.MemberId
 	m.WorkWeixin_UserId = userInfo.UserId
 
-	if c, err := o.QueryTable(m.TableNameWithPrefix()).Filter("member_id", m.MemberId).Count(); err != nil {
+	if c, err := o.QueryTable(m).Filter("member_id", m.MemberId).Count(); err != nil {
 		return err
 	} else if c > 0 {
 		return errors.New("已绑定，不可重复绑定")
@@ -138,7 +138,7 @@ func (m *DingTalkAccount) ExistedMember(userid string) (*Member, error) {
 	o := orm.NewOrm()
 	account := NewDingTalkAccount()
 	member := NewMember()
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("dingtalk_user_id", userid).One(account)
+	err := o.QueryTable(m).Filter("dingtalk_user_id", userid).One(account)
 	if err != nil {
 		return member, err
 	}
@@ -159,7 +159,7 @@ func (m *DingTalkAccount) ExistedMember(userid string) (*Member, error) {
 // AddBind 添加一个用户.
 func (m *DingTalkAccount) AddBind(o orm.TxOrmer, userInfo auth2.UserInfo, member *Member) error {
 	tmpM := NewDingTalkAccount()
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("dingtalk_user_id", userInfo.UserId).One(tmpM)
+	err := o.QueryTable(m).Filter("dingtalk_user_id", userInfo.UserId).One(tmpM)
 	if err == nil {
 		if tmpM.MemberId == member.MemberId {
 			return nil
@@ -173,7 +173,7 @@ func (m *DingTalkAccount) AddBind(o orm.TxOrmer, userInfo auth2.UserInfo, member
 	m.Dingtalk_UserId = userInfo.UserId
 	m.MemberId = member.MemberId
 
-	if c, err := o.QueryTable(m.TableNameWithPrefix()).Filter("member_id", m.MemberId).Count(); err != nil {
+	if c, err := o.QueryTable(m).Filter("member_id", m.MemberId).Count(); err != nil {
 		return err
 	} else if c > 0 {
 		return errors.New("已绑定，不可重复绑定")

@@ -20,7 +20,6 @@ import (
 	"github.com/beego/beego/v2/client/orm"
 	"github.com/beego/beego/v2/core/logs"
 	"github.com/beego/beego/v2/server/web"
-	"github.com/mindoc-org/mindoc/cache"
 	"github.com/mindoc-org/mindoc/conf"
 	"github.com/mindoc-org/mindoc/utils"
 )
@@ -83,13 +82,13 @@ func (item *Document) Find(id int) (*Document, error) {
 
 	o := orm.NewOrm()
 
-	err := o.QueryTable(item.TableNameWithPrefix()).Filter("document_id", id).One(item)
+	err := o.QueryTable(item).Filter("document_id", id).One(item)
 
 	if err == orm.ErrNoRows {
 		return item, ErrDataNotExist
 	}
 
-	return item, nil
+	return item, err
 }
 
 // 插入和更新文档.
@@ -128,7 +127,7 @@ func (item *Document) InsertOrUpdate(cols ...string) error {
 func (item *Document) FindByIdentityFirst(identify string, bookId int) (*Document, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(item.TableNameWithPrefix()).Filter("book_id", bookId).Filter("identify", identify).One(item)
+	err := o.QueryTable(item).Filter("book_id", bookId).Filter("identify", identify).One(item)
 
 	return item, err
 }
@@ -154,13 +153,13 @@ func deleteDocumentRows(tx orm.TxOrmer, ids []int, kind int) error {
 	return err
 }
 
-// 一次读取同一项目下的父子关系，提交删除后再清理每个节点的缓存。
+// 一次读取同一项目下的父子关系，提交删除后清理导出文件。
 func (item *Document) RecursiveDocument(docId int) error {
 	var removed []*Document
 	err := withCommittedTx(orm.NewOrm(), func(tx orm.TxOrmer) error {
 		var docs []*Document
 		_, err := tx.QueryTable(item).Filter("book_id", item.BookId).Limit(-1).
-			All(&docs, "document_id", "parent_id", "book_id", "identify")
+			All(&docs, "document_id", "parent_id")
 		if err != nil {
 			return err
 		}
@@ -217,68 +216,28 @@ func (item *Document) RecursiveDocument(docId int) error {
 	if err != nil {
 		return err
 	}
-	for _, doc := range removed {
-		doc.InvalidateCache()
-	}
 	item.invalidateExports()
 	return nil
 }
 
-func (item *Document) cacheKeys() []string {
-	keys := []string{"Document.Id." + strconv.Itoa(item.DocumentId)}
-	if item.Identify != "" {
-		keys = append(keys, fmt.Sprintf("Document.BookId.%d.Identify.%s", item.BookId, item.Identify))
+// ReadPublished 直接读取发布快照。单独发布已保存的草稿不会递增编辑版本。
+func (item *Document) ReadPublished(bookID int, key string) (*Document, error) {
+	q := orm.NewOrm().QueryTable(item).Filter("book_id", bookID)
+	if id, err := strconv.Atoi(key); err == nil {
+		q = q.Filter("document_id", id)
+	} else {
+		q = q.Filter("identify", key)
 	}
-	return keys
-}
-
-func (item *Document) InvalidateCache() {
-	for _, key := range item.cacheKeys() {
-		if err := cache.Delete(key); err != nil {
-			logs.Error("删除文档缓存失败 %s: %v", key, err)
-		}
-	}
-}
-
-// 阅读缓存不保存草稿。同步写入，避免延迟的异步写入覆盖删除操作。
-func (item Document) cachePublished() {
-	item.Content, item.Markdown, item.PublishedMarkdown = "", "", ""
-	for _, key := range item.cacheKeys() {
-		if err := cache.Put(key, item, time.Hour); err != nil {
-			_ = cache.Delete(key)
-			logs.Error("写入文档缓存失败 %s: %v", key, err)
-		}
-	}
-}
-
-func (item *Document) FromCacheById(id int) (*Document, error) {
-	if err := cache.Get("Document.Id."+strconv.Itoa(id), item); err == nil && item.DocumentId == id {
-		return item, nil
-	}
-	doc, err := item.Find(id)
-	if err == nil {
-		doc.cachePublished()
-	}
-	return doc, err
-}
-
-func (item *Document) FromCacheByIdentify(identify string, bookId int) (*Document, error) {
-	key := fmt.Sprintf("Document.BookId.%d.Identify.%s", bookId, identify)
-	if err := cache.Get(key, item); err == nil && item.BookId == bookId && item.Identify == identify && item.DocumentId > 0 {
-		return item, nil
-	}
-	doc, err := item.FindByIdentityFirst(identify, bookId)
-	if err == nil {
-		doc.cachePublished()
-	}
-	return doc, err
+	err := q.One(item, "document_id", "book_id", "identify", "document_name", "markdown_theme", "release",
+		"version", "view_count", "is_open", "member_id", "create_time", "modify_time", "modify_at", "parent_id", "order_sort")
+	return item, err
 }
 
 // 根据项目ID查询文档列表.
 func (item *Document) FindListByBookId(bookId int) (docs []*Document, err error) {
 	o := orm.NewOrm()
 
-	_, err = o.QueryTable(item.TableNameWithPrefix()).Filter("book_id", bookId).OrderBy("order_sort").All(&docs)
+	_, err = o.QueryTable(item).Filter("book_id", bookId).OrderBy("order_sort").All(&docs)
 
 	return
 }
@@ -287,7 +246,7 @@ func (item *Document) FindListByBookId(bookId int) (docs []*Document, err error)
 func (item *Document) IsExist(documentId int) bool {
 	o := orm.NewOrm()
 
-	return o.QueryTable(item.TableNameWithPrefix()).Filter("document_id", documentId).Exist()
+	return o.QueryTable(item).Filter("document_id", documentId).Exist()
 }
 
 var ErrEditConflict = errors.New("编辑版本已变化")
@@ -357,7 +316,6 @@ func (item *Document) invalidateExports() {
 }
 
 func (item *Document) afterPublication() {
-	item.cachePublished()
 	item.invalidateExports()
 	// 刷新倒排索引
 	go func(docId int, docName, release string) {
@@ -429,12 +387,12 @@ func (item *Document) processRelease(input string) (string, error) {
 	//处理附件
 	if selector := docQuery.Find("div.attach-list").First(); selector.Size() <= 0 {
 		//处理附件
-		attachList, err := NewAttachment().FindListByDocumentId(item.DocumentId)
+		attachList, err := NewAttachment().FindListByDocumentId(item.BookId, item.DocumentId)
 		if err == nil && len(attachList) > 0 {
 			content := bytes.NewBufferString("<div class=\"attach-list\"><strong>" + i18n.Tr(item.Lang, "doc.attachment") + "</strong><ul>")
 			for _, attach := range attachList {
 				if strings.HasPrefix(attach.HttpPath, "/") {
-					attach.HttpPath = strings.TrimSuffix(conf.BaseUrl, "/") + attach.HttpPath
+					attach.HttpPath = conf.SiteURL() + attach.HttpPath
 				}
 				li := fmt.Sprintf("<li><a href=\"%s\" target=\"_blank\" title=\"%s\">%s</a></li>", html.EscapeString(attach.HttpPath), html.EscapeString(attach.FileName), html.EscapeString(attach.FileName))
 
@@ -526,7 +484,7 @@ func (item *Document) processRelease(input string) (string, error) {
 // 增加阅读次数
 func (item *Document) IncrViewCount(id int) {
 	o := orm.NewOrm()
-	o.QueryTable(item.TableNameWithPrefix()).Filter("document_id", id).Update(orm.Params{
+	o.QueryTable(item).Filter("document_id", id).Update(orm.Params{
 		"view_count": orm.ColValue(orm.ColAdd, 1),
 	})
 }

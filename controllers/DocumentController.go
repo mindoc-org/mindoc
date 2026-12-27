@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -162,85 +163,49 @@ func (c *DocumentController) Read() {
 
 	c.TplName = fmt.Sprintf("document/%s_read.tpl", bookResult.Theme)
 
-	doc := models.NewDocument()
-	if docId, err := strconv.Atoi(id); err == nil {
-		doc, err = doc.FromCacheById(docId)
-		if err != nil || doc == nil {
-			logs.Error("从缓存中读取文档时失败 ->", err)
+	doc, err := models.NewDocument().ReadPublished(bookResult.BookId, id)
+	if err != nil {
+		if err == orm.ErrNoRows {
 			c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.doc_not_exist"))
-			return
+		} else {
+			logs.Error("从数据库查询文档时出错 ->", err)
+			c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.unknown_exception"))
 		}
-	} else {
-		doc, err = doc.FromCacheByIdentify(id, bookResult.BookId)
-		if err != nil || doc == nil {
-			if err == orm.ErrNoRows {
-				c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.doc_not_exist"))
-			} else {
-				logs.Error("从数据库查询文档时出错 ->", err)
-				c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.unknown_exception"))
-			}
-			return
-		}
+		return
 	}
-
-	if doc.BookId != bookResult.BookId {
-		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.doc_not_exist"))
-	}
-	// 复用阅读页的项目目录，拒绝已删除或已改名的旧缓存。
 	treeJson, err := models.NewDocument().FindDocumentTree2(bookResult.BookId)
 	if err != nil {
 		c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.build_doc_tree_error"))
 		return
 	}
-	found := false
-	for _, node := range treeJson {
-		if node.DocumentId == doc.DocumentId && node.Identify == doc.Identify {
-			doc.ViewCount = node.ViewCount
-			found = true
-			break
-		}
-	}
-	if !found {
+	// 正文与目录分两次读取，中间可能发生删除或改名。
+	if !slices.ContainsFunc(treeJson, func(node *models.DocumentTree) bool {
+		return node.DocumentId == doc.DocumentId && node.Identify == doc.Identify
+	}) {
 		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.doc_not_exist"))
 		return
 	}
 	doc.Lang = c.Lang
 	doc.Processor()
 
-	attach, err := models.NewAttachment().FindListByDocumentId(doc.DocumentId)
+	attach, err := models.NewAttachment().FindListByDocumentId(doc.BookId, doc.DocumentId)
 	if err == nil {
 		doc.AttachList = attach
 	}
 
-	// prev,next
-	res := getTreeRecursive(treeJson, 0)
-	flat := make([]DocumentTreeFlatten, 0)
-	Flatten(res, &flat)
-	var index int
-	for i, v := range flat {
-		if v.DocumentId == doc.DocumentId {
-			index = i
-		}
-	}
+	flat := make([]DocumentTreeFlatten, 0, len(treeJson))
+	Flatten(getTreeRecursive(treeJson, 0), &flat)
+	index := slices.IndexFunc(flat, func(v DocumentTreeFlatten) bool { return v.DocumentId == doc.DocumentId })
+	// 旧数据的父目录可能已缺失。仍可通过原链接阅读，隐藏无关的前后篇。
 	var PrevName, PrevPath, NextName, NextPath string
-	if index == 0 {
-		c.Data["PrevName"] = ""
-		PrevName = ""
-	} else {
-		c.Data["PrevPath"] = identify + "/" + flat[index-1].Identify
-		c.Data["PrevName"] = flat[index-1].DocumentName
-		PrevPath = identify + "/" + flat[index-1].Identify
-		PrevName = flat[index-1].DocumentName
+	if index > 0 {
+		PrevName, PrevPath = flat[index-1].DocumentName, identify+"/"+flat[index-1].Identify
 	}
-	if index == len(flat)-1 {
-		c.Data["NextName"] = ""
-		NextName = ""
-	} else {
-		c.Data["NextPath"] = identify + "/" + flat[index+1].Identify
-		c.Data["NextName"] = flat[index+1].DocumentName
-		NextPath = identify + "/" + flat[index+1].Identify
-		NextName = flat[index+1].DocumentName
+	if index >= 0 && index+1 < len(flat) {
+		NextName, NextPath = flat[index+1].DocumentName, identify+"/"+flat[index+1].Identify
 	}
+	c.Data["PrevName"], c.Data["PrevPath"] = PrevName, PrevPath
+	c.Data["NextName"], c.Data["NextPath"] = NextName, NextPath
 
 	doc.IncrViewCount(doc.DocumentId)
 	doc.ViewCount = doc.ViewCount + 1
@@ -260,7 +225,9 @@ func (c *DocumentController) Read() {
 		data.DocId = doc.DocumentId
 		data.DocIdentify = doc.Identify
 		data.DocTitle = doc.DocumentName
-		data.Body = doc.Release + "<div class='wiki-bottom-left'>" + i18n.Tr(c.Lang, "doc.prev") + "： <a href='/docs/" + PrevPath + "' rel='prev'>" + PrevName + "</a><br />" + i18n.Tr(c.Lang, "doc.next") + "： <a href='/docs/" + NextPath + "' rel='next'>" + NextName + "</a><br /></div>"
+		data.Body = doc.Release + fmt.Sprintf("<div class='wiki-bottom-left'>%s： <a href='/docs/%s' rel='prev'>%s</a><br />%s： <a href='/docs/%s' rel='next'>%s</a><br /></div>",
+			i18n.Tr(c.Lang, "doc.prev"), template.HTMLEscapeString(PrevPath), template.HTMLEscapeString(PrevName),
+			i18n.Tr(c.Lang, "doc.next"), template.HTMLEscapeString(NextPath), template.HTMLEscapeString(NextName))
 		data.Title = doc.DocumentName + " - Powered by MinDoc"
 		data.Version = doc.Version
 		data.ViewCount = doc.ViewCount
@@ -317,20 +284,11 @@ func getTreeRecursive(list []*models.DocumentTree, parentId int) (res []*models.
 }
 
 // 递归将树状结构体转换为扁平结构体数组
-// func Flatten(list []*models.DocumentTree, flattened *[]DocumentTreeFlatten) (flatten *[]DocumentTreeFlatten) {
 func Flatten(list []*models.DocumentTree, flattened *[]DocumentTreeFlatten) {
-	// Treeslice := make([]*DocumentTreeFlatten, 0)
 	for _, v := range list {
-		tree := make([]DocumentTreeFlatten, 1)
-		tree[0].DocumentId = v.DocumentId
-		tree[0].DocumentName = v.DocumentName
-		tree[0].Identify = v.Identify
-		*flattened = append(*flattened, tree...)
-		if len(v.Children) > 0 {
-			Flatten(v.Children, flattened)
-		}
+		*flattened = append(*flattened, DocumentTreeFlatten{DocumentId: v.DocumentId, DocumentName: v.DocumentName, Identify: v.Identify})
+		Flatten(v.Children, flattened)
 	}
-	return
 }
 
 func (c *DocumentController) resolveEditDocument(bookId int, id string) (*models.Document, error) {
@@ -510,14 +468,13 @@ func (c *DocumentController) Create() {
 		c.JsonResult(6003, i18n.Tr(c.Lang, "message.doc_not_exist"))
 		return
 	}
-	previous := *document
 
 	document.MemberId = c.Member.MemberId
 	document.BookId = bookId
 
 	document.Identify = docIdentify
 
-	document.Version = max(previous.Version+1, time.Now().Unix())
+	document.Version = max(document.Version+1, time.Now().Unix())
 	document.DocumentName = docName
 	document.ParentId = parentId
 
@@ -533,9 +490,6 @@ func (c *DocumentController) Create() {
 		logs.Error("添加或更新文档时出错 -> ", err)
 		c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
 	} else {
-		if previous.DocumentId > 0 {
-			previous.InvalidateCache()
-		}
 		c.JsonResult(0, "ok", document)
 	}
 }
@@ -819,25 +773,20 @@ func (c *DocumentController) RemoveAttachment() {
 		c.JsonResult(6003, i18n.Tr(c.Lang, "message.doc_not_exist"))
 	}
 
+	if attach.BookId == 0 || attach.BookId != document.BookId {
+		c.JsonResult(6002, i18n.Tr(c.Lang, "message.attachment_not_exist"))
+	}
 	if c.Member.Role != conf.MemberSuperRole {
-		rel, err := models.NewRelationship().FindByBookIdAndMemberId(document.BookId, c.Member.MemberId)
-		if err != nil {
-			logs.Error(err)
-			c.JsonResult(6004, i18n.Tr(c.Lang, "message.no_permission"))
-		}
-
-		if rel.RoleId == conf.BookObserver {
+		role, err := models.NewBook().FindForRoleId(document.BookId, c.Member.MemberId)
+		if err != nil || role == conf.BookObserver || c.Member.Role == conf.MemberReaderRole {
 			c.JsonResult(6004, i18n.Tr(c.Lang, "message.no_permission"))
 		}
 	}
-
 	err = attach.Delete()
 	if err != nil {
 		logs.Error(err)
 		c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
 	}
-
-	os.Remove(filepath.Join(conf.WorkingDirectory, attach.FilePath))
 
 	c.JsonResult(0, "ok", attach)
 }
@@ -1029,7 +978,7 @@ func (c *DocumentController) Content() {
 
 		c.JsonResult(0, "ok", doc)
 	}
-	attach, err := models.NewAttachment().FindListByDocumentId(doc.DocumentId)
+	attach, err := models.NewAttachment().FindListByDocumentId(doc.BookId, doc.DocumentId)
 	if err == nil {
 		doc.AttachList = attach
 	}
@@ -1094,7 +1043,7 @@ func (c *DocumentController) Export() {
 		defer os.RemoveAll(dir)
 		withDrafts := c.Member != nil && (c.Member.IsAdministrator() ||
 			bookResult.RoleId == conf.BookFounder || bookResult.RoleId == conf.BookAdmin || bookResult.RoleId == conf.BookEditor)
-		p, err := bookResult.ExportMarkdown(dir, withDrafts)
+		p, err := bookResult.ExportMarkdown(dir, withDrafts, c.BaseUrl())
 		if err != nil {
 			logs.Error("导出 Markdown 失败: %v", err)
 			c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.failed"))
@@ -1154,7 +1103,7 @@ func (c *DocumentController) QrCode() {
 		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.item_not_exist"))
 	}
 
-	uri := conf.URLFor("DocumentController.Index", ":key", identify)
+	uri := c.BaseUrl() + web.URLFor("DocumentController.Index", ":key", identify)
 	code, err := qr.Encode(uri, qr.L, qr.Unicode)
 	if err != nil {
 		logs.Error("生成二维码失败 ->", err)

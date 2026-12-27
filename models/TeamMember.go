@@ -41,7 +41,7 @@ func (m *TeamMember) TableUnique() [][]string {
 }
 
 func (m *TeamMember) QueryTable() orm.QuerySeter {
-	return orm.NewOrm().QueryTable(m.TableNameWithPrefix())
+	return orm.NewOrm().QueryTable(m)
 }
 
 func NewTeamMember() *TeamMember {
@@ -59,7 +59,7 @@ func (m *TeamMember) First(id int, cols ...string) (*TeamMember, error) {
 	}
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("team_member_id", id).One(m, cols...)
+	err := o.QueryTable(m).Filter("team_member_id", id).One(m, cols...)
 
 	if err != nil && err != orm.ErrNoRows {
 		logs.Error("查询团队成员错误 ->", err)
@@ -75,7 +75,7 @@ func (m *TeamMember) ChangeRoleId(teamId int, memberId int, roleId conf.BookRole
 	}
 	o := orm.NewOrm()
 
-	err = o.QueryTable(m.TableNameWithPrefix()).Filter("team_id", teamId).Filter("member_id", memberId).OrderBy("-team_member_id").One(m)
+	err = o.QueryTable(m).Filter("team_id", teamId).Filter("member_id", memberId).OrderBy("-team_member_id").One(m)
 
 	if err != nil {
 		logs.Error("查询团队用户时失败 ->", err)
@@ -97,7 +97,7 @@ func (m *TeamMember) FindFirst(teamId, memberId int) (*TeamMember, error) {
 		return nil, ErrInvalidParameter
 	}
 	o := orm.NewOrm()
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("team_id", teamId).Filter("member_id", memberId).One(m)
+	err := o.QueryTable(m).Filter("team_id", teamId).Filter("member_id", memberId).One(m)
 
 	if err != nil {
 		logs.Error("查询团队用户失败 ->", err)
@@ -118,7 +118,7 @@ func (m *TeamMember) Save(cols ...string) (err error) {
 
 	o := orm.NewOrm()
 
-	if !o.QueryTable(NewTeam().TableNameWithPrefix()).Filter("team_id", m.TeamId).Exist() {
+	if !o.QueryTable(NewTeam()).Filter("team_id", m.TeamId).Exist() {
 		return errors.New("团队不存在")
 	}
 	if !o.QueryTable(NewMember()).Filter("member_id", m.MemberId).Filter("status", 0).Exist() {
@@ -126,7 +126,7 @@ func (m *TeamMember) Save(cols ...string) (err error) {
 	}
 
 	if m.TeamMemberId <= 0 {
-		if o.QueryTable(m.TableNameWithPrefix()).Filter("team_id", m.TeamId).Filter("member_id", m.MemberId).Exist() {
+		if o.QueryTable(m).Filter("team_id", m.TeamId).Filter("member_id", m.MemberId).Exist() {
 			return errors.New("团队中已存在该用户")
 		}
 		_, err = o.Insert(m)
@@ -145,7 +145,7 @@ func (m *TeamMember) Delete(id int) (err error) {
 	if id <= 0 {
 		return ErrInvalidParameter
 	}
-	_, err = orm.NewOrm().QueryTable(m.TableNameWithPrefix()).Filter("team_member_id", id).Delete()
+	_, err = orm.NewOrm().QueryTable(m).Filter("team_member_id", id).Delete()
 
 	if err != nil {
 		logs.Error("删除团队用户时出错 ->", err)
@@ -163,7 +163,7 @@ func (m *TeamMember) FindToPager(teamId, pageIndex, pageSize int) (list []*TeamM
 
 	o := orm.NewOrm()
 
-	_, err = o.QueryTable(m.TableNameWithPrefix()).Filter("team_id", teamId).Offset(offset).Limit(pageSize).All(&list)
+	_, err = o.QueryTable(m).Filter("team_id", teamId).Offset(offset).Limit(pageSize).All(&list)
 
 	if err != nil {
 		if err != orm.ErrNoRows {
@@ -171,7 +171,7 @@ func (m *TeamMember) FindToPager(teamId, pageIndex, pageSize int) (list []*TeamM
 		}
 		return
 	}
-	c, err := o.QueryTable(m.TableNameWithPrefix()).Filter("team_id", teamId).Count()
+	c, err := o.QueryTable(m).Filter("team_id", teamId).Count()
 
 	if err != nil {
 		return
@@ -214,8 +214,8 @@ func (m *TeamMember) FindNotJoinMemberByAccount(teamId int, account string, limi
 	o := orm.NewOrm()
 
 	sql := `select mdmb.member_id,mdmb.account,mdmb.real_name,team.team_member_id
-from md_members as mdmb 
-  left join md_team_member as team on team.team_id = ? and mdmb.member_id = team.member_id
+from ` + siteTable("members") + ` as mdmb
+  left join ` + siteTable("team_member") + ` as team on team.team_id = ? and mdmb.member_id = team.member_id
   where mdmb.account like ? or mdmb.real_name like ? AND team_member_id IS NULL
   order by mdmb.member_id desc 
 limit ?;`
@@ -249,8 +249,8 @@ func (m *TeamMember) FindByBookIdAndMemberId(bookId, memberId int) (*TeamMember,
 	}
 	//一个用户可能在多个团队中，且一个项目可能有多个团队参与。因此需要查询用户最大权限。
 	sql := `select *
-from md_team_member as team
-where team.team_id in (select rel.team_id from md_team_relationship as rel where rel.book_id = ?) 
+from ` + siteTable("team_member") + ` as team
+where team.team_id in (select rel.team_id from ` + siteTable("team_relationship") + ` as rel where rel.book_id = ?)
 and team.member_id = ? order by team.role_id asc limit 1;`
 
 	o := orm.NewOrm()

@@ -86,9 +86,13 @@ func (c *SettingController) Password() {
 		if err != nil {
 			c.JsonResult(6007, i18n.Tr(c.Lang, "message.pwd_encrypt_failed"))
 		}
-		c.Member.Password, c.Member.SessionMigration = pwd, ""
-		if err := c.Member.Update("password", "session_migration"); err != nil {
-			c.JsonResult(6008, err.Error())
+		if err := c.Member.ChangePassword(pwd); err != nil {
+			if err == models.ErrorMemberPasswordError {
+				c.JsonResult(6005, i18n.Tr(c.Lang, "message.wrong_origin_pwd"))
+			}
+			logs.Error("保存新密码失败: %v", err)
+			c.JsonResult(6008, i18n.Tr(c.Lang, "message.failed"))
+			return
 		}
 		c.SetMember(*c.Member)
 		c.JsonResult(0, "ok")

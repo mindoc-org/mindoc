@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 
-	"io/ioutil"
 	"os"
 
 	"github.com/beego/beego/v2/client/orm"
@@ -243,14 +242,13 @@ func (c *ManagerController) EditMember() {
 		}
 		cols := []string{"real_name", "email", "phone", "description"}
 		if password1 != "" {
-			cols = append(cols, "password", "session_migration")
+			cols = append(cols, "password")
 			password, err := utils.PasswordHash(password1)
 			if err != nil {
 				logs.Error(err)
 				c.JsonResult(6003, i18n.Tr(c.Lang, "message.pwd_encrypt_failed"))
 			}
 			member.Password = password
-			member.SessionMigration = ""
 		}
 		if err := member.Update(cols...); err != nil {
 			c.JsonResult(6004, err.Error())
@@ -405,7 +403,7 @@ func (c *ManagerController) EditBook() {
 		c.JsonResult(0, "ok")
 	}
 	if book.PrivateToken != "" {
-		book.PrivateToken = conf.URLFor("DocumentController.Index", ":key", book.Identify, "token", book.PrivateToken)
+		book.PrivateToken = c.BaseUrl() + web.URLFor("DocumentController.Index", ":key", book.Identify, "token", book.PrivateToken)
 	}
 	bookResult := models.NewBookResult()
 	bookResult.ToBookResult(*book)
@@ -459,7 +457,7 @@ func (c *ManagerController) CreateToken() {
 			logs.Error("生成阅读令牌失败 => ", err)
 			c.JsonResult(6003, i18n.Tr(c.Lang, "message.failed"))
 		}
-		c.JsonResult(0, "ok", conf.URLFor("DocumentController.Index", ":key", book.Identify, "token", book.PrivateToken))
+		c.JsonResult(0, "ok", c.BaseUrl()+web.URLFor("DocumentController.Index", ":key", book.Identify, "token", book.PrivateToken))
 	} else {
 		book.PrivateToken = ""
 		if err := book.Update(); err != nil {
@@ -735,8 +733,6 @@ func (c *ManagerController) AttachDelete() {
 		logs.Error("AttachDelete => ", err)
 		c.JsonResult(6001, err.Error())
 	}
-	attach.FilePath = filepath.Join(conf.WorkingDirectory, attach.FilePath)
-
 	if err := attach.Delete(); err != nil {
 		logs.Error("AttachDelete => ", err)
 		c.JsonResult(6002, err.Error())
@@ -798,31 +794,14 @@ func (c *ManagerController) Config() {
 		if content == "" {
 			c.JsonResult(500, "配置文件不能为空")
 		}
-		tf, err := ioutil.TempFile(os.TempDir(), "mindoc")
-
-		if err != nil {
-			logs.Error("创建临时文件失败 ->", err)
-			c.JsonResult(5001, "创建临时文件失败")
-		}
-		defer tf.Close()
-
-		tf.WriteString(content)
-
-		err = web.LoadAppConfig("ini", tf.Name())
-
-		if err != nil {
-			logs.Error("加载配置文件失败 ->", err)
-			c.JsonResult(5002, "加载配置文件失败")
-		}
-		err = filetil.CopyFile(tf.Name(), conf.ConfigurationFile)
-		if err != nil {
+		if err := conf.ReloadSiteConfig([]byte(content)); err != nil {
 			logs.Error("保存配置文件失败 ->", err)
 			c.JsonResult(5003, "保存配置文件失败")
 		}
 		c.JsonResult(0, "保存成功")
 	}
 	c.Data["ConfigContent"] = ""
-	if b, err := ioutil.ReadFile(conf.ConfigurationFile); err == nil {
+	if b, err := os.ReadFile(conf.ConfigurationFile); err == nil {
 		c.Data["ConfigContent"] = string(b)
 	}
 }

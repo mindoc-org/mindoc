@@ -180,11 +180,11 @@ func buildSearchResults(results []*models.ContentReverseIndexResult, words []str
 	}
 
 	// 批量加载 Document 和 Blog
-	docMap, err := batchLoadByIds(models.NewDocument().TableNameWithPrefix(), "document_id__in", docIds, func(d *models.Document) int { return d.DocumentId })
+	docMap, err := batchLoadByIds("document_id__in", docIds, func(d *models.Document) int { return d.DocumentId })
 	if err != nil {
 		return nil, err
 	}
-	blogMap, err := batchLoadByIds(models.NewBlog().TableNameWithPrefix(), "blog_id__in", blogIds, func(b *models.Blog) int { return b.BlogId })
+	blogMap, err := batchLoadByIds("blog_id__in", blogIds, func(b *models.Blog) int { return b.BlogId })
 	if err != nil {
 		return nil, err
 	}
@@ -221,13 +221,13 @@ func buildSearchResults(results []*models.ContentReverseIndexResult, words []str
 		}
 	}
 
-	bookMap, err := batchLoadByIds(models.NewBook().TableNameWithPrefix(), "book_id__in", bookIds, func(b *models.Book) int { return b.BookId })
+	bookMap, err := batchLoadByIds("book_id__in", bookIds, func(b *models.Book) int { return b.BookId })
 	if err != nil {
 		return nil, err
 	}
 	filterInaccessibleBooks(bookMap, memberId)
 
-	memberMap, err := batchLoadByIds(models.NewMember().TableNameWithPrefix(), "member_id__in", memberIds, func(m *models.Member) int { return m.MemberId }, "member_id", "account", "real_name")
+	memberMap, err := batchLoadByIds("member_id__in", memberIds, func(m *models.Member) int { return m.MemberId }, "member_id", "account", "real_name")
 	if err != nil {
 		return nil, err
 	}
@@ -692,7 +692,7 @@ func (c *SearchController) SearchV2() {
 }
 
 // batchLoadByIds 通用分片批量加载函数
-func batchLoadByIds[T any](tableName, filterField string, ids []int, getKey func(*T) int, fields ...string) (map[int]*T, error) {
+func batchLoadByIds[T any](filterField string, ids []int, getKey func(*T) int, fields ...string) (map[int]*T, error) {
 	result := make(map[int]*T)
 	if len(ids) == 0 {
 		return result, nil
@@ -706,14 +706,14 @@ func batchLoadByIds[T any](tableName, filterField string, ids []int, getKey func
 		var items []*T
 		o := orm.NewOrm()
 		var err error
-		qs := o.QueryTable(tableName).Filter(filterField, ids[i:end])
+		qs := o.QueryTable(new(T)).Filter(filterField, ids[i:end])
 		if len(fields) > 0 {
 			_, err = qs.All(&items, fields...)
 		} else {
 			_, err = qs.All(&items)
 		}
 		if err != nil {
-			return result, fmt.Errorf("批量加载 %s 失败: %w", tableName, err)
+			return result, fmt.Errorf("批量加载 %T 失败: %w", new(T), err)
 		}
 		for _, item := range items {
 			result[getKey(item)] = item

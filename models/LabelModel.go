@@ -35,7 +35,7 @@ func NewLabel() *Label {
 func (m *Label) FindFirst(field string, value interface{}) (*Label, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter(field, value).One(m)
+	err := o.QueryTable(m).Filter(field, value).One(m)
 
 	return m, err
 }
@@ -44,11 +44,11 @@ func (m *Label) FindFirst(field string, value interface{}) (*Label, error) {
 func (m *Label) InsertOrUpdate(labelName string) error {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("label_name", labelName).One(m)
+	err := o.QueryTable(m).Filter("label_name", labelName).One(m)
 	if err != nil && err != orm.ErrNoRows {
 		return err
 	}
-	count, _ := o.QueryTable(NewBook().TableNameWithPrefix()).Filter("label__icontains", labelName).Count()
+	count, _ := o.QueryTable(NewBook()).Filter("label__icontains", labelName).Count()
 	m.BookNumber = int(count)
 	m.LabelName = labelName
 
@@ -78,7 +78,7 @@ func (m *Label) InsertOrUpdateMulti(labels string) {
 //删除标签
 func (m *Label) Delete() error {
 	o := orm.NewOrm()
-	_, err := o.Raw("DELETE FROM "+m.TableNameWithPrefix()+" WHERE label_id= ?", m.LabelId).Exec()
+	_, err := o.Raw("DELETE FROM "+escape_name(m.TableNameWithPrefix())+" WHERE label_id= ?", m.LabelId).Exec()
 
 	if err != nil {
 		return err
@@ -90,7 +90,7 @@ func (m *Label) Delete() error {
 func (m *Label) FindToPager(pageIndex, pageSize int) (labels []*Label, totalCount int, err error) {
 	o := orm.NewOrm()
 
-	count, err := o.QueryTable(m.TableNameWithPrefix()).Count()
+	count, err := o.QueryTable(m).Count()
 
 	if err != nil {
 		return
@@ -99,7 +99,7 @@ func (m *Label) FindToPager(pageIndex, pageSize int) (labels []*Label, totalCoun
 
 	offset := (pageIndex - 1) * pageSize
 
-	_, err = o.QueryTable(m.TableNameWithPrefix()).OrderBy("-book_number").Offset(offset).Limit(pageSize).All(&labels)
+	_, err = o.QueryTable(m).OrderBy("-book_number").Offset(offset).Limit(pageSize).All(&labels)
 
 	if err == orm.ErrNoRows {
 		logs.Info("没有查询到标签 ->", err)

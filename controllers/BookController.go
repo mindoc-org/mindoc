@@ -17,6 +17,7 @@ import (
 
 	"github.com/beego/beego/v2/client/orm"
 	"github.com/beego/beego/v2/core/logs"
+	"github.com/beego/beego/v2/server/web"
 	"github.com/mindoc-org/mindoc/conf"
 	"github.com/mindoc-org/mindoc/graphics"
 	"github.com/mindoc-org/mindoc/models"
@@ -117,7 +118,7 @@ func (c *BookController) Setting() {
 		c.Abort("403")
 	}
 	if book.PrivateToken != "" {
-		book.PrivateToken = conf.URLFor("DocumentController.Index", ":key", book.Identify, "token", book.PrivateToken)
+		book.PrivateToken = c.BaseUrl() + web.URLFor("DocumentController.Index", ":key", book.Identify, "token", book.PrivateToken)
 	}
 
 	c.Data["Model"] = book

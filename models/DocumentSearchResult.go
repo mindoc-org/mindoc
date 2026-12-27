@@ -9,6 +9,7 @@ import (
 	"github.com/beego/beego/v2/client/orm"
 	"github.com/beego/beego/v2/core/logs"
 	"github.com/beego/beego/v2/server/web"
+	"github.com/mindoc-org/mindoc/conf"
 )
 
 type DocumentSearchResult struct {
@@ -37,13 +38,18 @@ func need_escape(keyword string) bool {
 	return false
 }
 
+// Raw joins must use the same literal prefix and identifier casing as the ORM.
+func siteTable(name string) string {
+	return escape_name(conf.GetDatabasePrefix() + name)
+}
+
 func escape_name(name string) string {
 	dbadapter, _ := web.AppConfig.String("db_adapter")
 	ch := "`"
 	if strings.EqualFold(dbadapter, "postgres") {
 		ch = `"`
 	}
-	return fmt.Sprintf("%s%s%s", ch, name, ch)
+	return ch + strings.ReplaceAll(name, ch, ch+ch) + ch
 }
 
 func NewDocumentSearchResult() *DocumentSearchResult {
@@ -80,11 +86,11 @@ func (m *DocumentSearchResult) FindToPager(keyword string, pageIndex, pageSize, 
 
 	if memberId <= 0 {
 		blogBody := blogSearchBodySQL()
-		blogFilter := ` LEFT JOIN md_documents AS linked ON blog.blog_type = 1 AND linked.document_id = blog.document_id
+		blogFilter := ` LEFT JOIN ` + siteTable("documents") + ` AS linked ON blog.blog_type = 1 AND linked.document_id = blog.document_id
        WHERE blog.blog_status IN ('public','publish') AND (blog.blog_type = 0 OR linked.document_id IS NOT NULL)
          AND ((` + blogBody + `) LIKE ? OR blog.blog_title LIKE ?)`
-		sql1 := `SELECT count(doc.document_id) as total_count FROM md_documents AS doc
-  LEFT JOIN md_books as book ON doc.book_id = book.book_id
+		sql1 := `SELECT count(doc.document_id) as total_count FROM ` + siteTable("documents") + ` AS doc
+  LEFT JOIN ` + siteTable("books") + ` as book ON doc.book_id = book.book_id
 WHERE book.privately_owned = 0 AND (doc.document_name LIKE ? OR doc.release LIKE ?) `
 
 		sql2 := `SELECT
@@ -112,10 +118,10 @@ FROM (
          mdmb.account AS author,
          'document'     AS search_type,
          CASE WHEN doc.document_name LIKE ? THEN 2 ELSE 1 END AS relevance
-       FROM md_documents AS doc
-         LEFT JOIN md_books AS book ON doc.book_id = book.book_id
-         LEFT JOIN md_relationship AS rel ON book.book_id = rel.book_id AND rel.role_id = 0
-         LEFT JOIN md_members AS mdmb ON rel.member_id = mdmb.member_id
+       FROM ` + siteTable("documents") + ` AS doc
+         LEFT JOIN ` + siteTable("books") + ` AS book ON doc.book_id = book.book_id
+         LEFT JOIN ` + siteTable("relationship") + ` AS rel ON book.book_id = rel.book_id AND rel.role_id = 0
+         LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel.member_id = mdmb.member_id
        WHERE book.privately_owned = 0 AND (doc.document_name LIKE ? OR doc.release LIKE ?)
      UNION ALL
 SELECT
@@ -131,9 +137,9 @@ SELECT
   mdmb.account AS author,
   'book'     AS search_type,
   CASE WHEN book.book_name LIKE ? THEN 2 ELSE 1 END AS relevance
-FROM  md_books AS book
-       LEFT JOIN md_relationship AS rel ON book.book_id = rel.book_id AND rel.role_id = 0
-       LEFT JOIN md_members AS mdmb ON rel.member_id = mdmb.member_id
+FROM  ` + siteTable("books") + ` AS book
+       LEFT JOIN ` + siteTable("relationship") + ` AS rel ON book.book_id = rel.book_id AND rel.role_id = 0
+       LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel.member_id = mdmb.member_id
 WHERE book.privately_owned = 0 AND (book.book_name LIKE ? OR book.description LIKE ?)
 
        UNION ALL
@@ -150,8 +156,8 @@ WHERE book.privately_owned = 0 AND (book.book_name LIKE ? OR book.description LI
          mdmb.account,
          'blog' AS search_type,
          CASE WHEN blog.blog_title LIKE ? THEN 2 ELSE 1 END AS relevance
-       FROM md_blogs AS blog
-         LEFT JOIN md_members AS mdmb ON blog.member_id = mdmb.member_id
+       FROM ` + siteTable("blogs") + ` AS blog
+         LEFT JOIN ` + siteTable("members") + ` AS mdmb ON blog.member_id = mdmb.member_id
          ` + blogFilter + `
      ) AS union_table
 ORDER BY relevance DESC, create_time DESC, document_id DESC
@@ -162,7 +168,7 @@ LIMIT ? OFFSET ?;`
 			logs.Error("查询搜索结果失败 -> ", err)
 			return
 		}
-		sql3 := "SELECT count(*) FROM md_blogs AS blog" + blogFilter
+		sql3 := "SELECT count(*) FROM " + siteTable("blogs") + " AS blog" + blogFilter
 
 		c := 0
 		err = o.Raw(escape_sql(sql3), keyword, keyword).QueryRow(&c)
@@ -173,7 +179,7 @@ LIMIT ? OFFSET ?;`
 
 		totalCount += c
 		//查询项目的数量
-		sql4 := `SELECT count(*) as total_count FROM md_books as book
+		sql4 := `SELECT count(*) as total_count FROM ` + siteTable("books") + ` as book
 WHERE book.privately_owned = 0 AND (book.book_name LIKE ? OR book.description LIKE ?);`
 
 		err = o.Raw(escape_sql(sql4), keyword, keyword).QueryRow(&c)
@@ -190,15 +196,12 @@ WHERE book.privately_owned = 0 AND (book.book_name LIKE ? OR book.description LI
 			return
 		}
 	} else {
-		sql1 := `SELECT count(doc.document_id) as total_count FROM md_documents AS doc
-  LEFT JOIN md_books as book ON doc.book_id = book.book_id
-  LEFT JOIN md_relationship AS rel ON doc.book_id = rel.book_id AND rel.role_id = 0
-  LEFT JOIN md_relationship AS rel1 ON doc.book_id = rel1.book_id AND rel1.member_id = ?
-			left join (select * from (select book_id,team_member_id,role_id
-                   	from md_team_relationship as mtr
-					left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )as t group by t.role_id,t.team_member_id,t.book_id) as team 
-					on team.book_id = book.book_id
-WHERE (book.privately_owned = 0 OR rel1.relationship_id > 0 or team.team_member_id > 0)  AND (doc.document_name LIKE ? OR doc.release LIKE ?);`
+		sql1 := `SELECT count(doc.document_id) as total_count FROM ` + siteTable("documents") + ` AS doc
+  LEFT JOIN ` + siteTable("books") + ` as book ON doc.book_id = book.book_id
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON doc.book_id = rel.book_id AND rel.role_id = 0
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel1 ON doc.book_id = rel1.book_id AND rel1.member_id = ?
+			` + teamBookJoin() + `
+WHERE (book.privately_owned = 0 OR rel1.relationship_id > 0 or team.book_id IS NOT NULL)  AND (doc.document_name LIKE ? OR doc.release LIKE ?);`
 
 		sql2 := `SELECT
   document_id,
@@ -225,22 +228,13 @@ FROM (
          mdmb.account AS author,
          'document'     AS search_type,
          CASE WHEN doc.document_name LIKE ? THEN 2 ELSE 1 END AS relevance
-       FROM md_documents AS doc
-         LEFT JOIN md_books AS book ON doc.book_id = book.book_id
-         LEFT JOIN md_relationship AS rel ON book.book_id = rel.book_id AND rel.role_id = 0
-         LEFT JOIN md_members AS mdmb ON rel.member_id = mdmb.member_id
-         LEFT JOIN md_relationship AS rel1 ON doc.book_id = rel1.book_id AND rel1.member_id = ?
-         LEFT JOIN (SELECT *
-                    FROM (SELECT
-                            book_id,
-                            team_member_id,
-                            role_id
-                          FROM md_team_relationship AS mtr
-                            LEFT JOIN md_team_member AS mtm ON mtm.team_id = mtr.team_id AND mtm.member_id = ?
-                          ORDER BY role_id DESC) AS t
-                    GROUP BY t.role_id, t.team_member_id, t.book_id) AS team
-           ON team.book_id = book.book_id
-       WHERE (book.privately_owned = 0 OR rel1.relationship_id > 0 OR team.team_member_id > 0) AND
+       FROM ` + siteTable("documents") + ` AS doc
+         LEFT JOIN ` + siteTable("books") + ` AS book ON doc.book_id = book.book_id
+         LEFT JOIN ` + siteTable("relationship") + ` AS rel ON book.book_id = rel.book_id AND rel.role_id = 0
+         LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel.member_id = mdmb.member_id
+         LEFT JOIN ` + siteTable("relationship") + ` AS rel1 ON doc.book_id = rel1.book_id AND rel1.member_id = ?
+         ` + teamBookJoin() + `
+       WHERE (book.privately_owned = 0 OR rel1.relationship_id > 0 OR team.book_id IS NOT NULL) AND
              (doc.document_name LIKE ? OR doc.release LIKE ?)
        UNION ALL
 
@@ -257,21 +251,12 @@ FROM (
          mdmb.account AS author,
          'book'     AS search_type,
          CASE WHEN book.book_name LIKE ? THEN 2 ELSE 1 END AS relevance
-       FROM md_books AS book
-         LEFT JOIN md_relationship AS rel ON book.book_id = rel.book_id AND rel.role_id = 0
-         LEFT JOIN md_members AS mdmb ON rel.member_id = mdmb.member_id
-         LEFT JOIN md_relationship AS rel1 ON book.book_id = rel1.book_id AND rel1.member_id = ?
-         LEFT JOIN (SELECT *
-                    FROM (SELECT
-                            book_id,
-                            team_member_id,
-                            role_id
-                          FROM md_team_relationship AS mtr
-                            LEFT JOIN md_team_member AS mtm ON mtm.team_id = mtr.team_id AND mtm.member_id = ?
-                          ORDER BY role_id DESC) AS t
-                    GROUP BY t.role_id, t.team_member_id, t.book_id) AS team
-           ON team.book_id = book.book_id
-       WHERE (book.privately_owned = 0 OR rel1.relationship_id > 0 OR team.team_member_id > 0) AND
+       FROM ` + siteTable("books") + ` AS book
+         LEFT JOIN ` + siteTable("relationship") + ` AS rel ON book.book_id = rel.book_id AND rel.role_id = 0
+         LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel.member_id = mdmb.member_id
+         LEFT JOIN ` + siteTable("relationship") + ` AS rel1 ON book.book_id = rel1.book_id AND rel1.member_id = ?
+         ` + teamBookJoin() + `
+       WHERE (book.privately_owned = 0 OR rel1.relationship_id > 0 OR team.book_id IS NOT NULL) AND
              (book.book_name LIKE ? OR book.description LIKE ?)
  UNION ALL
        SELECT
@@ -287,8 +272,8 @@ FROM (
          mdmb.account,
          'blog' AS search_type,
          CASE WHEN blog.blog_title LIKE ? THEN 2 ELSE 1 END AS relevance
-       FROM md_blogs AS blog
-         LEFT JOIN md_members AS mdmb ON blog.member_id = mdmb.member_id
+       FROM ` + siteTable("blogs") + ` AS blog
+         LEFT JOIN ` + siteTable("members") + ` AS mdmb ON blog.member_id = mdmb.member_id
        WHERE (blog.blog_status IN ('public','publish') OR blog.member_id = ?) AND blog.blog_type = 0 AND
              (blog.blog_release LIKE ? OR blog.blog_title LIKE ?)
      ) AS union_table
@@ -301,7 +286,7 @@ LIMIT ? OFFSET ?;`
 		}
 		sql3 := `       SELECT
          count(*)
-       FROM md_blogs AS blog
+       FROM ` + siteTable("blogs") + ` AS blog
        WHERE (blog.blog_status IN ('public','publish') OR blog.member_id = ?) AND blog.blog_type = 0 AND
              (blog.blog_release LIKE ? OR blog.blog_title LIKE ?);`
 
@@ -314,14 +299,11 @@ LIMIT ? OFFSET ?;`
 
 		totalCount += c
 
-		sql4 := `SELECT count(*) as total_count FROM md_books as book
-  LEFT JOIN md_relationship AS rel ON book.book_id = rel.book_id AND rel.role_id = 0
-  LEFT JOIN md_relationship AS rel1 ON book.book_id = rel1.book_id AND rel1.member_id = ?
-			left join (select * from (select book_id,team_member_id,role_id
-                   	from md_team_relationship as mtr
-					left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )as t group by t.role_id,t.team_member_id,t.book_id) as team
-					on team.book_id = book.book_id
-WHERE (book.privately_owned = 0 OR rel1.relationship_id > 0 or team.team_member_id > 0)  AND (book.book_name LIKE ? OR book.description LIKE ?);`
+		sql4 := `SELECT count(*) as total_count FROM ` + siteTable("books") + ` as book
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON book.book_id = rel.book_id AND rel.role_id = 0
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel1 ON book.book_id = rel1.book_id AND rel1.member_id = ?
+			` + teamBookJoin() + `
+WHERE (book.privately_owned = 0 OR rel1.relationship_id > 0 or team.book_id IS NOT NULL)  AND (book.book_name LIKE ? OR book.description LIKE ?);`
 
 		err = o.Raw(escape_sql(sql4), memberId, memberId, keyword, keyword).QueryRow(&c)
 		if err != nil {
@@ -343,7 +325,7 @@ WHERE (book.privately_owned = 0 OR rel1.relationship_id > 0 or team.team_member_
 func (m *DocumentSearchResult) SearchDocument(keyword string, bookId int) (docs []*DocumentSearchResult, err error) {
 	o := orm.NewOrm()
 
-	sql := fmt.Sprintf("SELECT * FROM md_documents WHERE book_id = ? AND (document_name LIKE ? OR %s LIKE ?) ", escape_name("release"))
+	sql := fmt.Sprintf("SELECT * FROM "+siteTable("documents")+" WHERE book_id = ? AND (document_name LIKE ? OR %s LIKE ?) ", escape_name("release"))
 	keyword = "%" + keyword + "%"
 
 	_need_escape := need_escape(keyword)
@@ -362,7 +344,7 @@ func (m *DocumentSearchResult) SearchDocument(keyword string, bookId int) (docs 
 func (m *DocumentSearchResult) SearchAllDocument(keyword string) (docs []*DocumentSearchResult, err error) {
 	o := orm.NewOrm()
 
-	sql := fmt.Sprintf("SELECT * FROM md_documents WHERE (document_name LIKE ? OR %s LIKE ?) ", escape_name("release"))
+	sql := fmt.Sprintf("SELECT * FROM "+siteTable("documents")+" WHERE (document_name LIKE ? OR %s LIKE ?) ", escape_name("release"))
 	keyword = "%" + keyword + "%"
 
 	_need_escape := need_escape(keyword)

@@ -155,7 +155,7 @@ func (m *BookResult) FindByIdentify(identify string, memberId int) (*BookResult,
 
 	doc := NewDocument()
 
-	err = o.QueryTable(doc.TableNameWithPrefix()).Filter("book_id", book.BookId).OrderBy("modify_time").One(doc)
+	err = o.QueryTable(doc).Filter("book_id", book.BookId).OrderBy("modify_time").One(doc)
 
 	if err == nil {
 		member2 := NewMember()
@@ -170,7 +170,7 @@ func (m *BookResult) FindByIdentify(identify string, memberId int) (*BookResult,
 func (m *BookResult) FindToPager(pageIndex, pageSize int) (books []*BookResult, totalCount int, err error) {
 	o := orm.NewOrm()
 
-	count, err := o.QueryTable(NewBook().TableNameWithPrefix()).Count()
+	count, err := o.QueryTable(NewBook()).Count()
 
 	if err != nil {
 		return
@@ -179,9 +179,9 @@ func (m *BookResult) FindToPager(pageIndex, pageSize int) (books []*BookResult, 
 
 	sql := `SELECT
 			book.*,rel.relationship_id,rel.role_id,m.account AS create_name,m.real_name
-		FROM md_books AS book
-			LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
-			LEFT JOIN md_members AS m ON rel.member_id = m.member_id
+		FROM ` + siteTable("books") + ` AS book
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
+			LEFT JOIN ` + siteTable("members") + ` AS m ON rel.member_id = m.member_id
 		ORDER BY book.order_index DESC ,book.book_id DESC  limit ? offset ?`
 
 	offset := (pageIndex - 1) * pageSize
@@ -234,7 +234,7 @@ func (m *BookResult) ToBookResult(book Book) *BookResult {
 
 	o := orm.NewOrm()
 
-	err := o.QueryTable(doc.TableNameWithPrefix()).Filter("book_id", book.BookId).OrderBy("modify_time").One(doc)
+	err := o.QueryTable(doc).Filter("book_id", book.BookId).OrderBy("modify_time").One(doc)
 
 	if err == nil {
 		member2 := NewMember()
@@ -383,7 +383,7 @@ func copySiteImage(name, dir string) (string, error) {
 		strings.Contains(relative, "\\") || !filetil.IsImageExt(relative) {
 		return "", os.ErrInvalid
 	}
-	in, err := os.OpenInRoot(filepath.Join(conf.WorkingDirectory, root), relative)
+	in, err := os.OpenInRoot(conf.AssetPath(root), relative)
 	if err != nil {
 		return "", err
 	}
@@ -590,7 +590,7 @@ func (m *BookResult) convert(job *exportJob) (ConvertBookResult, error) {
 			return convertBookResult, fmt.Errorf("处理导出文档 %d: %w", item.DocumentId, err)
 		}
 		var buf bytes.Buffer
-		if err := web.ExecuteViewPathTemplate(&buf, "document/export.tpl", viewPath, map[string]interface{}{"Model": m, "Lists": item, "BaseUrl": conf.BaseUrl}); err != nil {
+		if err := web.ExecuteViewPathTemplate(&buf, "document/export.tpl", viewPath, map[string]interface{}{"Model": m, "Lists": item, "BaseUrl": conf.SiteURL()}); err != nil {
 			return convertBookResult, err
 		}
 		if err := os.WriteFile(fpath, buf.Bytes(), 0644); err != nil {
@@ -598,24 +598,24 @@ func (m *BookResult) convert(job *exportJob) (ConvertBookResult, error) {
 		}
 	}
 
-	if err := filetil.CopyFile(filepath.Join(conf.WorkingDirectory, "static", "css", "kancloud.css"), filepath.Join(tempOutputPath, "styles", "css", "kancloud.css")); err != nil {
+	if err := filetil.CopyFile(conf.AssetPath("static", "css", "kancloud.css"), filepath.Join(tempOutputPath, "styles", "css", "kancloud.css")); err != nil {
 		logs.Error("复制CSS样式出错 -> static/css/kancloud.css", err)
 	}
-	if err := filetil.CopyFile(filepath.Join(conf.WorkingDirectory, "static", "css", "export.css"), filepath.Join(tempOutputPath, "styles", "css", "export.css")); err != nil {
+	if err := filetil.CopyFile(conf.AssetPath("static", "css", "export.css"), filepath.Join(tempOutputPath, "styles", "css", "export.css")); err != nil {
 		logs.Error("复制CSS样式出错 -> static/css/export.css", err)
 	}
-	if err := filetil.CopyFile(filepath.Join(conf.WorkingDirectory, "static", "editor.md", "css", "editormd.preview.css"), filepath.Join(tempOutputPath, "styles", "editor.md", "css", "editormd.preview.css")); err != nil {
+	if err := filetil.CopyFile(conf.AssetPath("static", "editor.md", "css", "editormd.preview.css"), filepath.Join(tempOutputPath, "styles", "editor.md", "css", "editormd.preview.css")); err != nil {
 		logs.Error("复制CSS样式出错 -> static/editor.md/css/editormd.preview.css", err)
 	}
 
-	if err := filetil.CopyFile(filepath.Join(conf.WorkingDirectory, "static", "css", "markdown.preview.css"), filepath.Join(tempOutputPath, "styles", "css", "markdown.preview.css")); err != nil {
+	if err := filetil.CopyFile(conf.AssetPath("static", "css", "markdown.preview.css"), filepath.Join(tempOutputPath, "styles", "css", "markdown.preview.css")); err != nil {
 		logs.Error("复制CSS样式出错 -> static/css/markdown.preview.css", err)
 	}
-	if err := filetil.CopyFile(filepath.Join(conf.WorkingDirectory, "static", "editor.md", "lib", "highlight", "styles", "github.css"), filepath.Join(tempOutputPath, "styles", "css", "github.css")); err != nil {
+	if err := filetil.CopyFile(conf.AssetPath("static", "editor.md", "lib", "highlight", "styles", "github.css"), filepath.Join(tempOutputPath, "styles", "css", "github.css")); err != nil {
 		logs.Error("复制CSS样式出错 -> static/editor.md/lib/highlight/styles/github.css", err)
 	}
 
-	if err := filetil.CopyDir(filepath.Join(conf.WorkingDirectory, "static", "font-awesome"), filepath.Join(tempOutputPath, "styles", "font-awesome")); err != nil {
+	if err := filetil.CopyDir(conf.AssetPath("static", "font-awesome"), filepath.Join(tempOutputPath, "styles", "font-awesome")); err != nil {
 		logs.Error("复制CSS样式出错 -> static/font-awesome", err)
 	}
 
@@ -649,11 +649,11 @@ func (m *BookResult) convert(job *exportJob) (ConvertBookResult, error) {
 }
 
 // 导出Markdown原始文件
-func (m *BookResult) ExportMarkdown(dir string, withDrafts bool) (string, error) {
+func (m *BookResult) ExportMarkdown(dir string, withDrafts bool, baseURL string) (string, error) {
 	outputPath := filepath.Join(dir, "book.zip")
 	tempOutputPath := filepath.Join(dir, "markdown")
 
-	bookUrl := conf.URLFor("DocumentController.Index", ":key", m.Identify) + "/"
+	bookUrl := baseURL + web.URLFor("DocumentController.Index", ":key", m.Identify) + "/"
 
 	err := exportMarkdown(m.BookId, tempOutputPath, bookUrl, withDrafts)
 
@@ -729,9 +729,13 @@ func archivePaths(docs []*Document) (map[int]string, map[string]int) {
 }
 
 func exportMarkdown(bookId int, baseDir, bookUrl string, withDrafts bool) error {
+	site, err := url.Parse(bookUrl)
+	if err != nil {
+		return err
+	}
 	o := orm.NewOrm()
 	var docs []*Document
-	_, err := o.QueryTable(NewDocument()).Filter("book_id", bookId).OrderBy("document_id").Limit(-1).
+	_, err = o.QueryTable(NewDocument()).Filter("book_id", bookId).OrderBy("document_id").Limit(-1).
 		All(&docs, "document_id", "identify", "parent_id", "document_name")
 	if err != nil {
 		return err
@@ -771,10 +775,15 @@ func exportMarkdown(bookId int, baseDir, bookUrl string, withDrafts bool) error 
 				if image {
 					return markdownImage(original, baseDir, dirPath)
 				}
-				if !strings.HasPrefix(original, bookUrl) {
-					return original
+				// 同时识别旧版导入时的绝对地址和新版的站内路径。
+				target, ok := strings.CutPrefix(original, bookUrl)
+				if !ok {
+					target, ok = strings.CutPrefix(original, site.EscapedPath())
+					if !ok {
+						return original
+					}
 				}
-				u, err := url.Parse(strings.TrimPrefix(original, bookUrl))
+				u, err := url.Parse(target)
 				if err != nil || u.Path == "" || u.IsAbs() || u.Host != "" {
 					return original
 				}
@@ -815,7 +824,7 @@ func (m *BookResult) FindFirstDocumentByBookId(bookId int) (*Document, error) {
 
 	doc := NewDocument()
 
-	err := o.QueryTable(doc.TableNameWithPrefix()).Filter("book_id", bookId).Filter("parent_id", 0).OrderBy("order_sort").One(doc)
+	err := o.QueryTable(doc).Filter("book_id", bookId).Filter("parent_id", 0).OrderBy("order_sort").One(doc)
 
 	return doc, err
 }

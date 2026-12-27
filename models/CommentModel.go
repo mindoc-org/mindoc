@@ -69,7 +69,7 @@ func (m *Comment) QueryCommentByDocumentId(doc_id, page, pagesize int, member *M
 	}
 
 	o := orm.NewOrm()
-	count, _ = o.QueryTable(m.TableNameWithPrefix()).Filter("document_id", doc_id).Count()
+	count, _ = o.QueryTable(m).Filter("document_id", doc_id).Count()
 	if -1 == page { // 请求最后一页
 		var total int = int(count)
 		if total%pagesize == 0 {
@@ -80,7 +80,7 @@ func (m *Comment) QueryCommentByDocumentId(doc_id, page, pagesize int, member *M
 	}
 	offset := (page - 1) * pagesize
 	ret_page = page
-	o.QueryTable(m.TableNameWithPrefix()).Filter("document_id", doc_id).OrderBy("comment_date").Offset(offset).Limit(pagesize).All(&comments)
+	o.QueryTable(m).Filter("document_id", doc_id).OrderBy("comment_date").Offset(offset).Limit(pagesize).All(&comments)
 
 	// 需要判断未登录的情况
 	var bookRole conf.BookRole
@@ -180,7 +180,7 @@ func (m *Comment) Delete() error {
 
 func (m *Comment) Find(id int, cols ...string) (*Comment, error) {
 	o := orm.NewOrm()
-	if err := o.QueryTable(m.TableNameWithPrefix()).Filter("comment_id", id).One(m, cols...); err != nil {
+	if err := o.QueryTable(m).Filter("comment_id", id).One(m, cols...); err != nil {
 		return m, err
 	}
 	return m, nil

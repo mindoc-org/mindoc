@@ -52,7 +52,7 @@ func (t *Template) Find(templateId int) (*Template, error) {
 
 	o := orm.NewOrm()
 
-	err := o.QueryTable(t.TableNameWithPrefix()).Filter("template_id", templateId).One(t)
+	err := o.QueryTable(t).Filter("template_id", templateId).One(t)
 
 	if err != nil {
 		logs.Error("查询模板时失败 ->%s", err)
@@ -69,7 +69,7 @@ func (t *Template) FindByBookId(bookId int) ([]*Template, error) {
 
 	var templateList []*Template
 
-	_, err := o.QueryTable(t.TableNameWithPrefix()).Filter("book_id", bookId).OrderBy("-template_id").All(&templateList)
+	_, err := o.QueryTable(t).Filter("book_id", bookId).OrderBy("-template_id").All(&templateList)
 
 	if err != nil {
 		logs.Error("查询模板列表失败 ->", err)
@@ -88,7 +88,7 @@ func (t *Template) FindAllByBookId(bookId int) ([]*Template, error) {
 
 	cond1 := cond.And("book_id", bookId).Or("is_global", 1)
 
-	qs := o.QueryTable(t.TableNameWithPrefix())
+	qs := o.QueryTable(t)
 
 	var templateList []*Template
 
@@ -108,7 +108,7 @@ func (t *Template) Delete(templateId int, memberId int) error {
 
 	o := orm.NewOrm()
 
-	qs := o.QueryTable(t.TableNameWithPrefix()).Filter("template_id", templateId)
+	qs := o.QueryTable(t).Filter("template_id", templateId)
 
 	if memberId > 0 {
 		qs = qs.Filter("member_id", memberId)
@@ -129,10 +129,10 @@ func (t *Template) Save(cols ...string) (err error) {
 	}
 	o := orm.NewOrm()
 
-	if !o.QueryTable(NewBook().TableNameWithPrefix()).Filter("book_id", t.BookId).Exist() {
+	if !o.QueryTable(NewBook()).Filter("book_id", t.BookId).Exist() {
 		return errors.New("项目不存在")
 	}
-	if !o.QueryTable(NewMember().TableNameWithPrefix()).Filter("member_id", t.MemberId).Filter("status", 0).Exist() {
+	if !o.QueryTable(NewMember()).Filter("member_id", t.MemberId).Filter("status", 0).Exist() {
 		return errors.New("用户已被禁用")
 	}
 	t.Version = time.Now().Unix()

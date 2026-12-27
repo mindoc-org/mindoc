@@ -104,7 +104,7 @@ func (book *Book) TableNameWithPrefix() string {
 }
 
 func (book *Book) QueryTable() orm.QuerySeter {
-	return orm.NewOrm().QueryTable(book.TableNameWithPrefix())
+	return orm.NewOrm().QueryTable(book)
 }
 
 func NewBook() *Book {
@@ -158,7 +158,7 @@ func (book *Book) Find(id int, cols ...string) (*Book, error) {
 	}
 	o := orm.NewOrm()
 
-	err := o.QueryTable(book.TableNameWithPrefix()).Filter("book_id", id).One(book, cols...)
+	err := o.QueryTable(book).Filter("book_id", id).One(book, cols...)
 
 	return book, err
 }
@@ -188,17 +188,12 @@ func (book *Book) Update(cols ...string) error {
 func (book *Book) Copy(identify string) error {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(book.TableNameWithPrefix()).Filter("identify", identify).One(book)
+	err := o.QueryTable(book).Filter("identify", identify).One(book)
 
 	if err != nil {
 		logs.Error("查询项目时出错 -> ", err)
 		return err
 	}
-	if _, err := o.Begin(); err != nil {
-		logs.Error("开启事物时出错 -> ", err)
-		return err
-	}
-
 	bookId := book.BookId
 	book.BookId = 0
 	book.Identify = book.Identify + fmt.Sprintf("%s-%s", identify, strconv.FormatInt(time.Now().UnixNano(), 32))
@@ -207,90 +202,33 @@ func (book *Book) Copy(identify string) error {
 	book.CommentCount = 0
 	book.HistoryCount = 0
 
-	/* v2 version of beego remove the o.Rollback api for transaction operation.
-	 * typically, in v1, you can write code like this:
-	 *
-	 *		o := orm.NewOrm()
-	 *		if err := o.Operateion(); err != nil {
-	 *			o.Rollback()
-	 *			...
-	 *		}
-	 *
-	 * however, in v2, this is not available. beego will handles the transaction in new way using
-	 * cluster. the new code is like below:
-	 *
-	 * 		o := orm.NewOrm()
-	 * 		if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error{
-	 *			err := o.Operations()
-	 *			if err != nil {
-	 *				return err
-	 * 			}
-	 *			...
-	 * 		}); err != nil {
-	 *			...
-	 * 		}
-	 *
-	 * 	when operation failed, it will automatically calls o.Rollback() for TxOrmer.
-	 *  more details see https://beego.me/docs/mvc/model/transaction.md
-	 */
-	if err := o.DoTx(func(ctx context.Context, txo orm.TxOrmer) error {
-		_, err := txo.Insert(book)
-		return err
-
-	}); err != nil {
-		logs.Error("复制项目时出错： %s", err)
-		return err
-	}
-
-	var rels []*Relationship
-
-	if err := o.DoTx(func(ctx context.Context, txo orm.TxOrmer) error {
-		_, err := txo.QueryTable(NewRelationship().TableNameWithPrefix()).Filter("book_id", bookId).All(&rels)
-		return err
-	}); err != nil {
-		logs.Error("复制项目关系时出错 -> ", err)
-		return err
-	}
-
-	for _, rel := range rels {
-		rel.BookId = book.BookId
-		rel.RelationshipId = 0
-		if err := o.DoTx(func(ctx context.Context, txo orm.TxOrmer) error {
-			_, err := txo.Insert(rel)
-			return err
-		}); err != nil {
-			logs.Error("复制项目关系时出错 -> ", err)
+	return withCommittedTx(o, func(tx orm.TxOrmer) error {
+		if _, err := tx.Insert(book); err != nil {
 			return err
 		}
-	}
-
-	var docs []*Document
-
-	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err := txOrm.QueryTable(NewDocument().TableNameWithPrefix()).Filter("book_id", bookId).Filter("parent_id", 0).All(&docs)
-		return err
-	}); err != nil && err != orm.ErrNoRows {
-		logs.Error("读取项目文档时出错 -> ", err)
-		return err
-	}
-
-	if len(docs) > 0 {
-		if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-			return recursiveInsertDocument(docs, txOrm, book.BookId, 0)
-		}); err != nil {
-			logs.Error("复制项目时出错 -> ", err)
+		var rels []*Relationship
+		if _, err := tx.QueryTable(NewRelationship()).Filter("book_id", bookId).Limit(-1).All(&rels); err != nil {
 			return err
 		}
-	}
-
-	return nil
+		for _, rel := range rels {
+			rel.BookId, rel.RelationshipId = book.BookId, 0
+			if _, err := tx.Insert(rel); err != nil {
+				return err
+			}
+		}
+		var docs []*Document
+		if _, err := tx.QueryTable(NewDocument()).Filter("book_id", bookId).Filter("parent_id", 0).Limit(-1).All(&docs); err != nil {
+			return err
+		}
+		return recursiveInsertDocument(docs, tx, book.BookId, 0)
+	})
 }
 
 // 递归的复制文档
 func recursiveInsertDocument(docs []*Document, o orm.TxOrmer, bookId int, parentId int) error {
 	for _, doc := range docs {
 
-		docId := doc.DocumentId
+		docId, sourceBook := doc.DocumentId, doc.BookId
 		doc.DocumentId = 0
 		doc.ParentId = parentId
 		doc.BookId = bookId
@@ -302,20 +240,20 @@ func recursiveInsertDocument(docs []*Document, o orm.TxOrmer, bookId int, parent
 		}
 
 		var attachList []*Attachment
-		//读取所有附件列表
-		if _, err := o.QueryTable(NewAttachment().TableNameWithPrefix()).Filter("document_id", docId).All(&attachList); err == nil {
-			for _, attach := range attachList {
-				attach.BookId = bookId
-				attach.DocumentId = doc.DocumentId
-				attach.AttachmentId = 0
-				if _, err := o.Insert(attach); err != nil {
-					return err
-				}
+		if _, err := o.QueryTable(NewAttachment()).Filter("book_id", sourceBook).Filter("document_id", docId).Limit(-1).All(&attachList); err != nil {
+			return err
+		}
+		for _, attach := range attachList {
+			attach.BookId = bookId
+			attach.DocumentId = doc.DocumentId
+			attach.AttachmentId = 0
+			if _, err := o.Insert(attach); err != nil {
+				return err
 			}
 		}
 		var subDocs []*Document
 
-		if _, err := o.QueryTable(NewDocument().TableNameWithPrefix()).Filter("parent_id", docId).All(&subDocs); err != nil && err != orm.ErrNoRows {
+		if _, err := o.QueryTable(NewDocument()).Filter("book_id", sourceBook).Filter("parent_id", docId).Limit(-1).All(&subDocs); err != nil && err != orm.ErrNoRows {
 			logs.Error("读取文档时出错 -> ", err)
 			return err
 		}
@@ -334,7 +272,7 @@ func (book *Book) FindByField(field string, value interface{}, cols ...string) (
 	o := orm.NewOrm()
 
 	var books []*Book
-	_, err := o.QueryTable(book.TableNameWithPrefix()).Filter(field, value).All(&books, cols...)
+	_, err := o.QueryTable(book).Filter(field, value).All(&books, cols...)
 
 	return books, err
 }
@@ -343,7 +281,7 @@ func (book *Book) FindByField(field string, value interface{}, cols ...string) (
 func (book *Book) FindByFieldFirst(field string, value interface{}) (*Book, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(book.TableNameWithPrefix()).Filter(field, value).One(book)
+	err := o.QueryTable(book).Filter(field, value).One(book)
 
 	return book, err
 
@@ -353,9 +291,17 @@ func (book *Book) FindByFieldFirst(field string, value interface{}) (*Book, erro
 func (book *Book) FindByIdentify(identify string, cols ...string) (*Book, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(book.TableNameWithPrefix()).Filter("identify", identify).One(book, cols...)
+	err := o.QueryTable(book).Filter("identify", identify).One(book, cols...)
 
 	return book, err
+}
+
+// 同一个项目可能经多个团队授权。每个项目仅返回该成员的最高团队权限。
+func teamBookJoin() string {
+	return ` LEFT JOIN (SELECT tr.book_id, MIN(tm.role_id) AS role_id
+        FROM ` + siteTable("team_relationship") + ` AS tr
+        JOIN ` + siteTable("team_member") + ` AS tm ON tm.team_id=tr.team_id
+        WHERE tm.member_id=? GROUP BY tr.book_id) AS team ON team.book_id=book.book_id `
 }
 
 // 分页查询指定用户的项目
@@ -363,19 +309,10 @@ func (book *Book) FindToPager(pageIndex, pageSize, memberId int, lang string) (b
 
 	o := orm.NewOrm()
 
-	//sql1 := "SELECT COUNT(book.book_id) AS total_count FROM " + book.TableNameWithPrefix() + " AS book LEFT JOIN " +
-	//	relationship.TableNameWithPrefix() + " AS rel ON book.book_id=rel.book_id AND rel.member_id = ? WHERE rel.relationship_id > 0 "
-
-	sql1 := `SELECT
-count(*) AS total_count
-FROM md_books AS book
-  LEFT JOIN md_relationship AS rel ON book.book_id = rel.book_id AND rel.member_id = ?
-  left join (select book_id,min(role_id) as role_id
-             from (select book_id,team_member_id,role_id
-                   from md_team_relationship as mtr
-                     left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )
-					as t group by t.book_id)
-			as team on team.book_id=book.book_id WHERE rel.role_id >= 0 or team.role_id >= 0`
+	sql1 := `SELECT count(*) AS total_count
+FROM ` + siteTable("books") + ` AS book
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON book.book_id = rel.book_id AND rel.member_id = ?
+  ` + teamBookJoin() + ` WHERE rel.role_id >= 0 or team.role_id >= 0`
 
 	err = o.Raw(sql1, memberId, memberId).QueryRow(&totalCount)
 
@@ -385,26 +322,15 @@ FROM md_books AS book
 
 	offset := (pageIndex - 1) * pageSize
 
-	//sql2 := "SELECT book.*,rel.member_id,rel.role_id,m.account as create_name FROM " + book.TableNameWithPrefix() + " AS book" +
-	//	" LEFT JOIN " + relationship.TableNameWithPrefix() + " AS rel ON book.book_id=rel.book_id AND rel.member_id = ?" +
-	//	" LEFT JOIN " + relationship.TableNameWithPrefix() + " AS rel1 ON book.book_id=rel1.book_id  AND rel1.role_id=0" +
-	//	" LEFT JOIN " + NewMember().TableNameWithPrefix() + " AS m ON rel1.member_id=m.member_id " +
-	//	" WHERE rel.relationship_id > 0 ORDER BY book.order_index DESC,book.book_id DESC LIMIT " + fmt.Sprintf("%d,%d", pageSize, offset)
-
 	sql2 := `SELECT
   book.*,
   case when rel.relationship_id  is null then team.role_id else rel.role_id end as role_id,
   m.account as create_name
-FROM md_books AS book
-  LEFT JOIN md_relationship AS rel ON book.book_id = rel.book_id AND rel.member_id = ?
-  left join (select book_id,min(role_id) as role_id
-             from (select book_id,team_member_id,role_id
-                   from md_team_relationship as mtr
-                     left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )
-					as t group by book_id) as team 
-			on team.book_id=book.book_id
-  LEFT JOIN md_relationship AS rel1 ON book.book_id = rel1.book_id AND rel1.role_id = 0
-  LEFT JOIN md_members AS m ON rel1.member_id = m.member_id
+FROM ` + siteTable("books") + ` AS book
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON book.book_id = rel.book_id AND rel.member_id = ?
+  ` + teamBookJoin() + `
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel1 ON book.book_id = rel1.book_id AND rel1.role_id = 0
+  LEFT JOIN ` + siteTable("members") + ` AS m ON rel1.member_id = m.member_id
 WHERE rel.role_id >= 0 or team.role_id >= 0
 ORDER BY book.order_index, book.book_id DESC limit ? offset ?`
 
@@ -413,7 +339,7 @@ ORDER BY book.order_index, book.book_id DESC limit ? offset ?`
 		logs.Error("分页查询项目列表 => ", err)
 		return
 	}
-	sql := "SELECT m.account,doc.modify_time FROM md_documents AS doc LEFT JOIN md_members AS m ON doc.modify_at=m.member_id WHERE book_id = ? LIMIT 1 ORDER BY doc.modify_time DESC"
+	sql := "SELECT m.account,doc.modify_time FROM " + siteTable("documents") + " AS doc LEFT JOIN " + siteTable("members") + " AS m ON doc.modify_at=m.member_id WHERE book_id = ? ORDER BY doc.modify_time DESC, doc.document_id DESC LIMIT 1"
 
 	if len(books) > 0 {
 		for index, book := range books {
@@ -455,7 +381,7 @@ func (book *Book) ThoroughDeleteBook(id int) error {
 
 	//删除附件,这里没有删除实际物理文件
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err = txOrm.Raw("DELETE FROM "+NewAttachment().TableNameWithPrefix()+" WHERE book_id=?", book.BookId).Exec()
+		_, err = txOrm.Raw("DELETE FROM "+escape_name(NewAttachment().TableNameWithPrefix())+" WHERE book_id=?", book.BookId).Exec()
 		return err
 	}); err != nil {
 		return err
@@ -465,9 +391,9 @@ func (book *Book) ThoroughDeleteBook(id int) error {
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
 		// 先查询该项目下的所有文档ID，然后删除对应的倒排索引
 		var docIds []int
-		_, err := txOrm.Raw("SELECT document_id FROM "+NewDocument().TableNameWithPrefix()+" WHERE book_id = ?", book.BookId).QueryRows(&docIds)
+		_, err := txOrm.Raw("SELECT document_id FROM "+escape_name(NewDocument().TableNameWithPrefix())+" WHERE book_id = ?", book.BookId).QueryRows(&docIds)
 		if err == nil && len(docIds) > 0 {
-			indexTable := NewContentReverseIndex().TableNameWithPrefix()
+			indexTable := escape_name(NewContentReverseIndex().TableNameWithPrefix())
 			// 删除 content_type=1 (Document) 且 content_id 在 docIds 中的倒排索引
 			placeholders := make([]string, len(docIds))
 			args := make([]interface{}, len(docIds)+1)
@@ -487,14 +413,14 @@ func (book *Book) ThoroughDeleteBook(id int) error {
 
 	//删除文档
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err = txOrm.Raw("DELETE FROM "+NewDocument().TableNameWithPrefix()+" WHERE book_id = ?", book.BookId).Exec()
+		_, err = txOrm.Raw("DELETE FROM "+escape_name(NewDocument().TableNameWithPrefix())+" WHERE book_id = ?", book.BookId).Exec()
 		return err
 	}); err != nil {
 		return err
 	}
 	//删除项目
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err = txOrm.Raw("DELETE FROM "+book.TableNameWithPrefix()+" WHERE book_id = ?", book.BookId).Exec()
+		_, err = txOrm.Raw("DELETE FROM "+escape_name(book.TableNameWithPrefix())+" WHERE book_id = ?", book.BookId).Exec()
 		return err
 	}); err != nil {
 		return err
@@ -503,14 +429,14 @@ func (book *Book) ThoroughDeleteBook(id int) error {
 	//删除关系
 
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err = txOrm.Raw("DELETE FROM "+NewRelationship().TableNameWithPrefix()+" WHERE book_id = ?", book.BookId).Exec()
+		_, err = txOrm.Raw("DELETE FROM "+escape_name(NewRelationship().TableNameWithPrefix())+" WHERE book_id = ?", book.BookId).Exec()
 		return err
 	}); err != nil {
 		return err
 	}
 
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err = txOrm.Raw(fmt.Sprintf("DELETE FROM %s WHERE book_id=?", NewTeamRelationship().TableNameWithPrefix()), book.BookId).Exec()
+		_, err = txOrm.Raw(fmt.Sprintf("DELETE FROM %s WHERE book_id=?", escape_name(NewTeamRelationship().TableNameWithPrefix())), book.BookId).Exec()
 		return err
 	}); err != nil {
 		return err
@@ -518,7 +444,7 @@ func (book *Book) ThoroughDeleteBook(id int) error {
 	//删除模板
 
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err = txOrm.Raw("DELETE FROM "+NewTemplate().TableNameWithPrefix()+" WHERE book_id = ?", book.BookId).Exec()
+		_, err = txOrm.Raw("DELETE FROM "+escape_name(NewTemplate().TableNameWithPrefix())+" WHERE book_id = ?", book.BookId).Exec()
 		return err
 	}); err != nil {
 		return err
@@ -550,33 +476,25 @@ func (book *Book) FindForHomeToPager(pageIndex, pageSize, memberId int) (books [
 	//如果是登录用户
 	if memberId > 0 {
 		sql1 := `SELECT COUNT(*)
-FROM md_books AS book
-  LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
-  left join (select book_id,min(role_id) AS role_id
-             from (select book_id,role_id
-                   from md_team_relationship as mtr
-                     left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )
-as t group by book_id) as team on team.book_id=book.book_id
+FROM ` + siteTable("books") + ` AS book
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
+  ` + teamBookJoin() + `
 WHERE book.privately_owned = 0 or rel.role_id >=0 or team.role_id >=0`
 		err = o.Raw(sql1, memberId, memberId).QueryRow(&totalCount)
 		if err != nil {
 			return
 		}
-		sql2 := `SELECT book.*,rel1.*,mdmb.account AS create_name,mdmb.real_name FROM md_books AS book
-  LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
-  left join (select book_id,min(role_id) AS role_id
-             from (select book_id,role_id
-                   from md_team_relationship as mtr
-                     left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )
-as t group by book_id) as team on team.book_id=book.book_id
-  LEFT JOIN md_relationship AS rel1 ON rel1.book_id = book.book_id AND rel1.role_id = 0
-  LEFT JOIN md_members AS mdmb ON rel1.member_id = mdmb.member_id
+		sql2 := `SELECT book.*,rel1.*,mdmb.account AS create_name,mdmb.real_name FROM ` + siteTable("books") + ` AS book
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
+  ` + teamBookJoin() + `
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel1 ON rel1.book_id = book.book_id AND rel1.role_id = 0
+  LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel1.member_id = mdmb.member_id
 WHERE book.privately_owned = 0 or rel.role_id >=0 or team.role_id >=0 ORDER BY order_index desc,book.book_id DESC limit ? offset ?`
 
 		_, err = o.Raw(sql2, memberId, memberId, pageSize, offset).QueryRows(&books)
 
 	} else {
-		count, err1 := o.QueryTable(book.TableNameWithPrefix()).Filter("privately_owned", 0).Count()
+		count, err1 := o.QueryTable(book).Filter("privately_owned", 0).Count()
 
 		if err1 != nil {
 			err = err1
@@ -584,9 +502,9 @@ WHERE book.privately_owned = 0 or rel.role_id >=0 or team.role_id >=0 ORDER BY o
 		}
 		totalCount = int(count)
 
-		sql := `SELECT book.*,rel.*,mdmb.account AS create_name,mdmb.real_name FROM md_books AS book
-			LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
-			LEFT JOIN md_members AS mdmb ON rel.member_id = mdmb.member_id
+		sql := `SELECT book.*,rel.*,mdmb.account AS create_name,mdmb.real_name FROM ` + siteTable("books") + ` AS book
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
+			LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel.member_id = mdmb.member_id
 			WHERE book.privately_owned = 0 ORDER BY order_index DESC ,book.book_id DESC limit ? offset ?`
 
 		_, err = o.Raw(sql, pageSize, offset).QueryRows(&books)
@@ -604,27 +522,21 @@ func (book *Book) FindForLabelToPager(keyword string, pageIndex, pageSize, membe
 	//如果是登录用户
 	if memberId > 0 {
 		sql1 := `SELECT COUNT(*)
-FROM md_books AS book
-  LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
-  left join (select *
-             from (select book_id,team_member_id,role_id
-                   from md_team_relationship as mtr
-                     left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )as t group by t.role_id,t.team_member_id,t.book_id) as team on team.book_id = book.book_id
-WHERE (relationship_id > 0 OR book.privately_owned = 0 or team.team_member_id > 0) AND book.label LIKE ?`
+FROM ` + siteTable("books") + ` AS book
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
+  ` + teamBookJoin() + `
+WHERE (relationship_id > 0 OR book.privately_owned = 0 or team.book_id IS NOT NULL) AND book.label LIKE ?`
 
 		err = o.Raw(sql1, memberId, memberId, keyword).QueryRow(&totalCount)
 		if err != nil {
 			return
 		}
-		sql2 := `SELECT book.*,rel1.*,mdmb.account AS create_name FROM md_books AS book
-			LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
-			left join (select * from (select book_id,team_member_id,role_id
-                   	from md_team_relationship as mtr
-					left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )as t group by t.role_id,t.team_member_id,t.book_id) as team 
-					on team.book_id = book.book_id
-			LEFT JOIN md_relationship AS rel1 ON rel1.book_id = book.book_id AND rel1.role_id = 0
-			LEFT JOIN md_members AS mdmb ON rel1.member_id = mdmb.member_id
-			WHERE (rel.relationship_id > 0 OR book.privately_owned = 0 or team.team_member_id > 0) 
+		sql2 := `SELECT book.*,rel1.*,mdmb.account AS create_name FROM ` + siteTable("books") + ` AS book
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
+			` + teamBookJoin() + `
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel1 ON rel1.book_id = book.book_id AND rel1.role_id = 0
+			LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel1.member_id = mdmb.member_id
+			WHERE (rel.relationship_id > 0 OR book.privately_owned = 0 or team.book_id IS NOT NULL)
 			AND book.label LIKE ? ORDER BY order_index DESC ,book.book_id DESC limit ? offset ?`
 
 		_, err = o.Raw(sql2, memberId, memberId, keyword, pageSize, offset).QueryRows(&books)
@@ -632,7 +544,7 @@ WHERE (relationship_id > 0 OR book.privately_owned = 0 or team.team_member_id > 
 		return
 
 	} else {
-		count, err1 := o.QueryTable(NewBook().TableNameWithPrefix()).Filter("privately_owned", 0).Filter("label__icontains", keyword).Count()
+		count, err1 := o.QueryTable(NewBook()).Filter("privately_owned", 0).Filter("label__icontains", keyword).Count()
 
 		if err1 != nil {
 			err = err1
@@ -640,9 +552,9 @@ WHERE (relationship_id > 0 OR book.privately_owned = 0 or team.team_member_id > 
 		}
 		totalCount = int(count)
 
-		sql := `SELECT book.*,rel.*,mdmb.account AS create_name FROM md_books AS book
-			LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
-			LEFT JOIN md_members AS mdmb ON rel.member_id = mdmb.member_id
+		sql := `SELECT book.*,rel.*,mdmb.account AS create_name FROM ` + siteTable("books") + ` AS book
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
+			LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel.member_id = mdmb.member_id
 			WHERE book.privately_owned = 0 AND book.label LIKE ? ORDER BY order_index DESC ,book.book_id DESC limit ? offset ?`
 
 		_, err = o.Raw(sql, keyword, pageSize, offset).QueryRows(&books)
@@ -667,7 +579,7 @@ func (book *Book) ReleaseContent(bookId int, lang string) {
 				o := orm.NewOrm()
 
 				var docs []*Document
-				_, err := o.QueryTable(NewDocument().TableNameWithPrefix()).Filter("book_id", bookId).Limit(-1).All(&docs)
+				_, err := o.QueryTable(NewDocument()).Filter("book_id", bookId).Limit(-1).All(&docs)
 
 				if err != nil {
 					logs.Error("发布失败 =>", bookId, err)
@@ -715,8 +627,8 @@ func (book *Book) FindForRoleId(bookId, memberId int) (conf.BookRole, error) {
 		return relationship.RoleId, nil
 	}
 	sql := `select role_id
-from md_team_relationship as mtr
-left join md_team_member as mtm using (team_id)
+from ` + siteTable("team_relationship") + ` as mtr
+left join ` + siteTable("team_member") + ` as mtm using (team_id)
 where mtr.book_id = ? and mtm.member_id = ? order by mtm.role_id asc limit 1;`
 
 	var roleId int
@@ -764,8 +676,8 @@ func (book *Book) FindRoleIdsByBookIds(bookIds []int, memberId int) map[int]conf
 			args[i] = id
 		}
 		sql := `SELECT mtr.book_id, MIN(mtm.role_id) AS role_id
-FROM ` + conf.GetDatabasePrefix() + `team_relationship AS mtr
-LEFT JOIN ` + conf.GetDatabasePrefix() + `team_member AS mtm ON mtm.team_id = mtr.team_id AND mtm.member_id = ?
+FROM ` + escape_name(NewTeamRelationship().TableNameWithPrefix()) + ` AS mtr
+LEFT JOIN ` + escape_name(NewTeamMember().TableNameWithPrefix()) + ` AS mtm ON mtm.team_id = mtr.team_id AND mtm.member_id = ?
 WHERE mtr.book_id IN (` + strings.Join(placeholders, ",") + `) AND mtm.member_id IS NOT NULL
 GROUP BY mtr.book_id`
 		allArgs := append([]interface{}{memberId}, args...)

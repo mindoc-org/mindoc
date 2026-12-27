@@ -1,6 +1,8 @@
 package controllers
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -39,6 +41,19 @@ func (c *BlogController) canReadBlog(blog *models.Blog) bool {
 	return true
 }
 
+// Bind a reader's grant to this article and password. Editing the body does
+// not require unlocking it again. Legacy ID-only grants expire on first use.
+func blogGrant(blog *models.Blog) []byte {
+	mac := hmac.New(sha256.New, []byte(conf.GetAppKey()))
+	fmt.Fprintf(mac, "blog:read:%d\x00%s", blog.BlogId, blog.Password)
+	return mac.Sum(nil)
+}
+
+func (c *BlogController) unlocked(blog *models.Blog) bool {
+	grant, ok := c.GetSession(fmt.Sprintf("blog:read:%d", blog.BlogId)).([]byte)
+	return ok && hmac.Equal(grant, blogGrant(blog))
+}
+
 // 文章阅读
 func (c *BlogController) Index() {
 	c.Prepare()
@@ -48,7 +63,6 @@ func (c *BlogController) Index() {
 	if blogId <= 0 {
 		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.page_not_existed"))
 	}
-	blogReadSession := fmt.Sprintf("blog:read:%d", blogId)
 
 	blog, err := models.NewBlog().FindFromCache(blogId)
 
@@ -66,12 +80,14 @@ func (c *BlogController) Index() {
 			c.JsonResult(6001, i18n.Tr(c.Lang, "message.blog_pwd_incorrect"))
 		} else if blog.BlogStatus == "password" && password == blog.Password {
 			// Store the session value for the next GET request.
-			_ = c.SetSession(blogReadSession, blogId)
+			if err := c.SetSession(fmt.Sprintf("blog:read:%d", blogId), blogGrant(blog)); err != nil {
+				c.JsonResult(6002, i18n.Tr(c.Lang, "message.failed"))
+			}
 			c.JsonResult(0, "OK")
 		} else {
 			c.JsonResult(0, "OK")
 		}
-	} else if blog.BlogStatus == "password" && c.GetSession(blogReadSession) == nil && // Read session doesn't exist
+	} else if blog.BlogStatus == "password" && !c.unlocked(blog) &&
 		(c.Member == nil || (blog.MemberId != c.Member.MemberId && !c.Member.IsAdministrator())) { // User isn't author or administrator
 		//如果不存在已输入密码的标记
 		c.TplName = "blog/index_password.tpl"
@@ -155,6 +171,50 @@ func (c *BlogController) ManageList() {
 
 }
 
+func (c *BlogController) canEditBook(bookID int) bool {
+	if c.Member.IsAdministrator() {
+		return true
+	}
+	role, err := models.NewBook().FindForRoleId(bookID, c.Member.MemberId)
+	return err == nil && role != conf.BookObserver
+}
+
+// 文章作者的项目权限可能已变更，读取草稿和操作附件前均需重新确认。
+func (c *BlogController) editableBlog(id int) (*models.Blog, error) {
+	if c.Member == nil || c.Member.Role == conf.MemberReaderRole {
+		return nil, models.ErrPermissionDenied
+	}
+	var blog *models.Blog
+	var err error
+	if c.Member.IsAdministrator() {
+		blog, err = models.NewBlog().Find(id)
+	} else {
+		blog, err = models.NewBlog().FindByIdAndMemberId(id, c.Member.MemberId)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if blog.BlogType == 1 && (blog.BookId <= 0 || !c.canEditBook(blog.BookId)) {
+		return nil, models.ErrPermissionDenied
+	}
+	return blog, nil
+}
+
+func loadLinkedDraft(blog *models.Blog) (*models.Document, error) {
+	if blog.BlogType != 1 {
+		return nil, nil
+	}
+	doc, err := models.NewDocument().Find(blog.DocumentId)
+	if err != nil {
+		return nil, err
+	}
+	if doc.BookId != blog.BookId {
+		return nil, models.ErrPermissionDenied
+	}
+	blog.BlogContent, blog.DocumentVersion = doc.Markdown, doc.Version
+	return doc, nil
+}
+
 // 文章设置
 func (c *BlogController) ManageSetting() {
 	c.Prepare()
@@ -207,13 +267,8 @@ func (c *BlogController) ManageSetting() {
 			}
 			documentId = doc.DocumentId
 
-			// 如果不是超级管理员，则校验权限
-			if !c.Member.IsAdministrator() {
-				bookResult, err := models.NewBookResult().FindByIdentify(book.Identify, c.Member.MemberId)
-
-				if err != nil || bookResult.RoleId == conf.BookObserver {
-					c.JsonResult(6002, i18n.Tr(c.Lang, "message.ref_doc_not_exist_or_no_permit"))
-				}
+			if !c.canEditBook(book.BookId) {
+				c.JsonResult(6002, i18n.Tr(c.Lang, "message.ref_doc_not_exist_or_no_permit"))
 			}
 		}
 
@@ -221,12 +276,7 @@ func (c *BlogController) ManageSetting() {
 		var err error
 		//如果文章ID存在，则从数据库中查询文章
 		if blogId > 0 {
-			if c.Member.IsAdministrator() {
-				blog, err = models.NewBlog().Find(blogId)
-			} else {
-				blog, err = models.NewBlog().FindByIdAndMemberId(blogId, c.Member.MemberId)
-			}
-
+			blog, err = c.editableBlog(blogId)
 			if err != nil {
 				c.JsonResult(6003, i18n.Tr(c.Lang, "message.blog_not_exist"))
 			}
@@ -261,6 +311,11 @@ func (c *BlogController) ManageSetting() {
 
 		blog.OrderIndex = orderIndex
 		detach := blog.BlogType == 1 && blogType == 0
+		if detach {
+			if _, err := loadLinkedDraft(blog); err != nil {
+				c.JsonResult(6003, i18n.Tr(c.Lang, "message.query_failed"))
+			}
+		}
 		blog.BlogType = blogType
 		blog.DocumentId = documentId
 		blog.BlogExcerpt = blogExcerpt
@@ -283,9 +338,9 @@ func (c *BlogController) ManageSetting() {
 
 	c.Data["DocumentIdentify"] = ""
 	if err == nil {
-		blog, err := models.NewBlog().FindByIdAndMemberId(blogId, c.Member.MemberId)
+		blog, err := c.editableBlog(blogId)
 		if err != nil {
-			c.ShowErrorPage(500, err.Error())
+			c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.blog_not_exist"))
 		}
 
 		c.Data["Model"] = blog
@@ -314,14 +369,7 @@ func (c *BlogController) ManageEdit() {
 		version, _ := c.GetInt64("version", 0)
 		cover := c.GetString("cover")
 
-		var blog *models.Blog
-		var err error
-
-		if c.Member.IsAdministrator() {
-			blog, err = models.NewBlog().Find(blogId)
-		} else {
-			blog, err = models.NewBlog().FindByIdAndMemberId(blogId, c.Member.MemberId)
-		}
+		blog, err := c.editableBlog(blogId)
 		if err != nil {
 			logs.Error("查询文章失败 ->", err)
 			c.JsonResult(6002, i18n.Tr(c.Lang, "message.query_failed"))
@@ -329,33 +377,15 @@ func (c *BlogController) ManageEdit() {
 		if version > 0 && blog.Version != version && cover != "yes" {
 			c.JsonResult(6005, i18n.Tr(c.Lang, "message.blog_has_modified"))
 		}
-		var linked *models.Document
-		if blog.BlogType == 1 {
-			doc, err := models.NewDocument().Find(blog.DocumentId)
-			if err != nil {
-				logs.Error("查询关联项目文档时出错 ->", err)
-				c.JsonResult(6003, i18n.Tr(c.Lang, "message.query_failed"))
-			}
-			book, err := models.NewBook().Find(doc.BookId)
-			if err != nil {
-				c.JsonResult(6002, i18n.Tr(c.Lang, "message.item_not_exist_or_no_permit"))
-			}
-
-			// 如果不是超级管理员，则校验权限
-			if !c.Member.IsAdministrator() {
-				bookResult, err := models.NewBookResult().FindByIdentify(book.Identify, c.Member.MemberId)
-
-				if err != nil || bookResult.RoleId == conf.BookObserver {
-					logs.Error("FindByIdentify => ", err)
-					c.JsonResult(6002, i18n.Tr(c.Lang, "message.ref_doc_not_exist_or_no_permit"))
-				}
-			}
-
-			linked = doc
+		linked, err := loadLinkedDraft(blog)
+		if err != nil {
+			c.JsonResult(6003, i18n.Tr(c.Lang, "message.query_failed"))
+		}
+		if linked != nil {
 			documentVersion, parseErr := c.GetInt64("documentVersion")
 			// Older customised templates send the blog version but no linked revision.
 			// Require confirmation in that case, preserving versionless API writes.
-			if cover != "yes" && ((parseErr == nil && documentVersion != doc.Version) ||
+			if cover != "yes" && ((parseErr == nil && documentVersion != linked.Version) ||
 				(parseErr != nil && (version > 0 || cover == "no" || c.GetString("documentVersion") != ""))) {
 				c.JsonResult(6005, i18n.Tr(c.Lang, "message.blog_has_modified"))
 			}
@@ -380,13 +410,9 @@ func (c *BlogController) ManageEdit() {
 	if blogId <= 0 {
 		c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.param_error"))
 	}
-	var blog *models.Blog
-	var err error
-
-	if c.Member.IsAdministrator() {
-		blog, err = models.NewBlog().Find(blogId)
-	} else {
-		blog, err = models.NewBlog().FindByIdAndMemberId(blogId, c.Member.MemberId)
+	blog, err := c.editableBlog(blogId)
+	if err == nil {
+		_, err = loadLinkedDraft(blog)
 	}
 	if err != nil {
 		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.blog_not_exist"))
@@ -448,12 +474,8 @@ func (c *BlogController) Upload() {
 		c.JsonResult(6001, i18n.Tr(c.Lang, "message.param_error"))
 	}
 
-	blog, err := models.NewBlog().Find(blogId)
-
+	blog, err := c.editableBlog(blogId)
 	if err != nil {
-		c.JsonResult(6010, i18n.Tr(c.Lang, "message.blog_not_exist"))
-	}
-	if !c.Member.IsAdministrator() && blog.MemberId != c.Member.MemberId {
 		c.JsonResult(6011, i18n.Tr(c.Lang, "message.no_permission"))
 	}
 
@@ -494,27 +516,6 @@ func (c *BlogController) Upload() {
 		}
 	}
 
-	// 如果是超级管理员，则不判断权限
-	if c.Member.IsAdministrator() {
-		_, err := models.NewBlog().Find(blogId)
-
-		if err != nil {
-			c.JsonResult(6006, i18n.Tr(c.Lang, "message.doc_not_exist_or_no_permit"))
-		}
-
-	} else {
-		_, err := models.NewBlog().FindByIdAndMemberId(blogId, c.Member.MemberId)
-
-		if err != nil {
-			logs.Error("查询文章时出错 -> ", err)
-			if err == orm.ErrNoRows {
-				c.JsonResult(6006, i18n.Tr(c.Lang, "message.no_permission"))
-			}
-
-			c.JsonResult(6001, err.Error())
-		}
-	}
-
 	fileName := "attach_" + strconv.FormatInt(time.Now().UnixNano(), 16)
 
 	filePath := filepath.Join(conf.WorkingDirectory, "uploads", "blog", time.Now().Format("200601"), fileName+ext)
@@ -540,17 +541,11 @@ func (c *BlogController) Upload() {
 		}
 	} else {
 		attachment := models.NewAttachment()
-		attachment.BookId = 0
+		attachment.BookId, attachment.DocumentId = blog.AttachmentOwner()
 		attachment.FileName = moreFile.Filename
 		attachment.CreateAt = c.Member.MemberId
 		attachment.FileExt = ext
 		attachment.FilePath = strings.TrimPrefix(filePath, conf.WorkingDirectory)
-		attachment.DocumentId = blogId
-		//如果是关联文章，则将附件设置为关联文档的文档上
-		if blog.BlogType == 1 {
-			attachment.BookId = blog.BookId
-			attachment.DocumentId = blog.DocumentId
-		}
 		if fileInfo, err := os.Stat(filePath); err == nil {
 			attachment.FileSize = float64(fileInfo.Size())
 		}
@@ -592,13 +587,9 @@ func (c *BlogController) RemoveAttachment() {
 	if attachId <= 0 {
 		c.JsonResult(6001, i18n.Tr(c.Lang, "message.param_error"))
 	}
-	blog, err := models.NewBlog().Find(blogId)
+	blog, err := c.editableBlog(blogId)
 	if err != nil {
-		if err == orm.ErrNoRows {
-			c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.doc_not_exist"))
-		} else {
-			c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.query_failed"))
-		}
+		c.JsonResult(6003, i18n.Tr(c.Lang, "message.no_permission"))
 	}
 	attach, err := models.NewAttachment().Find(attachId)
 
@@ -607,18 +598,7 @@ func (c *BlogController) RemoveAttachment() {
 		c.JsonResult(6002, i18n.Tr(c.Lang, "message.attachment_not_exist"))
 	}
 
-	if !c.Member.IsAdministrator() {
-		_, err := models.NewBlog().FindByIdAndMemberId(attach.DocumentId, c.Member.MemberId)
-
-		if err != nil {
-			logs.Error(err)
-			c.JsonResult(6003, i18n.Tr(c.Lang, "message.doc_not_exist"))
-		}
-	}
-
-	if blog.BlogType == 1 && attach.BookId != blog.BookId && attach.DocumentId != blog.DocumentId {
-		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.attachment_not_exist"))
-	} else if attach.BookId != 0 || attach.DocumentId != blogId {
+	if !blog.OwnsAttachment(attach) {
 		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.attachment_not_exist"))
 	}
 
@@ -626,8 +606,6 @@ func (c *BlogController) RemoveAttachment() {
 		logs.Error(err)
 		c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
 	}
-
-	os.Remove(filepath.Join(conf.WorkingDirectory, attach.FilePath))
 
 	c.JsonResult(0, "ok", attach)
 }
@@ -648,9 +626,8 @@ func (c *BlogController) Download() {
 			c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.query_failed"))
 		}
 	}
-	blogReadSession := fmt.Sprintf("blog:read:%d", blogId)
 	//如果没有启动匿名访问，或者设置了访问密码
-	if !c.canReadBlog(blog) || (c.Member == nil && !c.EnableAnonymous) || (blog.BlogStatus == "password" && password != blog.Password && c.GetSession(blogReadSession) == nil) {
+	if !c.canReadBlog(blog) || (c.Member == nil && !c.EnableAnonymous) || (blog.BlogStatus == "password" && password != blog.Password && !c.unlocked(blog)) {
 		c.ShowErrorPage(403, i18n.Tr(c.Lang, "message.no_permission"))
 	}
 
@@ -666,10 +643,7 @@ func (c *BlogController) Download() {
 		}
 	}
 
-	//如果是链接的文章，需要校验文档ID是否一致，如果不是，需要保证附件的项目ID为0且文档的ID等于博文ID
-	if blog.BlogType == 1 && attachment.DocumentId != blog.DocumentId {
-		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.attachment_not_exist"))
-	} else if blog.BlogType != 1 && (attachment.BookId != 0 || attachment.DocumentId != blogId) {
+	if !blog.OwnsAttachment(attachment) {
 		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.attachment_not_exist"))
 	}
 

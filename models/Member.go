@@ -39,8 +39,6 @@ type Member struct {
 	Account  string `orm:"size(100);unique;column(account);description(登录名)" json:"account"`
 	RealName string `orm:"size(255);column(real_name);description(真实姓名)" json:"real_name"`
 	Password string `orm:"size(1000);column(password);description(密码)" json:"-"`
-	// Only a transparent password upgrade writes this proof. No old password hash is retained.
-	SessionMigration string `orm:"column(session_migration);size(64);null" json:"-"`
 	//认证方式: local 本地数据库 /ldap LDAP
 	AuthMethod  string `orm:"column(auth_method);default(local);size(50);description(授权方式 local:本地校验 ldap：LDAP用户校验)" json:"auth_method"`
 	Description string `orm:"column(description);size(2000);description(描述)" json:"description"`
@@ -79,7 +77,7 @@ func NewMember() *Member {
 func (m *Member) migrationProof(old, current string) string {
 	mac := hmac.New(sha256.New, []byte(conf.GetAppKey()))
 	fmt.Fprintf(mac, "session-migration\x00%d\x00%s\x00%s", m.MemberId, old, current)
-	return hex.EncodeToString(mac.Sum(nil))
+	return "session:" + hex.EncodeToString(mac.Sum(nil))
 }
 
 func (m *Member) AcceptsSession(previous Member) bool {
@@ -89,12 +87,47 @@ func (m *Member) AcceptsSession(previous Member) bool {
 	if previous.Password == m.Password {
 		return true
 	}
-	return m.SessionMigration != "" && previous.Password != "" && m.AuthMethod == conf.AuthMethodLocal &&
-		hmac.Equal([]byte(m.SessionMigration), []byte(m.migrationProof(previous.Password, m.Password)))
+	if previous.Password == "" || m.AuthMethod != conf.AuthMethodLocal || !utils.PasswordNeedsUpgrade(previous.Password) || utils.PasswordNeedsUpgrade(m.Password) {
+		return false
+	}
+	// Only the first request carrying a pre-upgrade session needs a lookup.
+	var record MemberToken
+	proof := m.migrationProof(previous.Password, m.Password)
+	err := orm.NewOrm().QueryTable(&record).Filter("member_id", m.MemberId).Filter("email", "").
+		Filter("is_valid", true).Filter("token", proof).One(&record, "token")
+	return err == nil && hmac.Equal([]byte(record.Token), []byte(proof))
 }
 
 func (m *Member) CanChangePassword() bool {
 	return m.AuthMethod == conf.AuthMethodLocal && m.Password != ""
+}
+
+// ChangePassword applies only to the credential verified by the caller.
+// A reset, administrative change or disablement must win over a stale form.
+func (m *Member) ChangePassword(digest string) error {
+	if !m.CanChangePassword() || digest == "" || m.Status != 0 {
+		return ErrorMemberPasswordError
+	}
+	o := orm.NewOrm()
+	if err := m.validateUpdateEmail(o); err != nil {
+		return err
+	}
+	err := withCommittedTx(o, func(tx orm.TxOrmer) error {
+		n, err := tx.QueryTable(m).Filter("member_id", m.MemberId).
+			Filter("auth_method", conf.AuthMethodLocal).Filter("status", 0).
+			Filter("password", m.Password).Update(orm.Params{"password": digest})
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrorMemberPasswordError
+		}
+		return revokeResetLinks(tx, m.MemberId)
+	})
+	if err == nil {
+		m.Password = digest
+	}
+	return err
 }
 
 // Login 用户登录.
@@ -157,9 +190,18 @@ func (m *Member) Login(account string, password string) (*Member, error) {
 			}
 			// Do not overwrite a concurrent password reset or account change.
 			proof := member.migrationProof(member.Password, digest)
-			updated, err := o.QueryTable(member).Filter("member_id", member.MemberId).Filter("account", member.Account).
-				Filter("status", 0).Filter("auth_method", "local").Filter("password", member.Password).
-				Update(orm.Params{"password": digest, "session_migration": proof})
+			var updated int64
+			err = withCommittedTx(o, func(tx orm.TxOrmer) error {
+				n, err := tx.QueryTable(member).Filter("member_id", member.MemberId).Filter("account", member.Account).
+					Filter("status", 0).Filter("auth_method", "local").Filter("password", member.Password).
+					Update(orm.Params{"password": digest})
+				if err != nil || n != 1 {
+					return err
+				}
+				updated = n
+				_, err = tx.Insert(&MemberToken{MemberId: member.MemberId, Token: proof, IsValid: true})
+				return err
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -174,7 +216,7 @@ func (m *Member) Login(account string, password string) (*Member, error) {
 				}
 				return current, nil
 			}
-			member.Password, member.SessionMigration = digest, proof
+			member.Password = digest
 		}
 		member.ResolveRoleName()
 		return member, nil
@@ -443,15 +485,21 @@ func (m *Member) Add() error {
 	return nil
 }
 
-// Update 更新用户信息.
-func (m *Member) Update(cols ...string) error {
-	o := orm.NewOrm()
-
+func (m *Member) validateUpdateEmail(o orm.Ormer) error {
 	if m.Email == "" {
 		return errors.New("邮箱不能为空")
 	}
-	if c, err := o.QueryTable(m.TableNameWithPrefix()).Filter("email", m.Email).Exclude("member_id", m.MemberId).Count(); err == nil && c > 0 {
+	if c, err := o.QueryTable(m).Filter("email", m.Email).Exclude("member_id", m.MemberId).Count(); err == nil && c > 0 {
 		return errors.New("邮箱已被使用")
+	}
+	return nil
+}
+
+// Update 更新用户信息.
+func (m *Member) Update(cols ...string) error {
+	o := orm.NewOrm()
+	if err := m.validateUpdateEmail(o); err != nil {
+		return err
 	}
 	var err error
 	if len(cols) == 0 || slices.ContainsFunc(cols, func(col string) bool { return strings.EqualFold(col, "password") }) {
@@ -474,7 +522,7 @@ func (m *Member) Update(cols ...string) error {
 func (m *Member) Find(id int, cols ...string) (*Member, error) {
 	o := orm.NewOrm()
 
-	if err := o.QueryTable(m.TableNameWithPrefix()).Filter("member_id", id).One(m, cols...); err != nil {
+	if err := o.QueryTable(m).Filter("member_id", id).One(m, cols...); err != nil {
 		return m, err
 	}
 	m.ResolveRoleName()
@@ -497,7 +545,7 @@ func (m *Member) ResolveRoleName() {
 func (m *Member) FindByAccount(account string) (*Member, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("account", account).One(m)
+	err := o.QueryTable(m).Filter("account", account).One(m)
 
 	if err == nil {
 		m.ResolveRoleName()
@@ -510,7 +558,7 @@ func (m *Member) FindByAccountList(accounts ...string) ([]*Member, error) {
 	o := orm.NewOrm()
 
 	var members []*Member
-	_, err := o.QueryTable(m.TableNameWithPrefix()).Filter("account__in", accounts).All(&members)
+	_, err := o.QueryTable(m).Filter("account__in", accounts).All(&members)
 
 	if err == nil {
 		for _, item := range members {
@@ -528,13 +576,13 @@ func (m *Member) FindToPager(pageIndex, pageSize int) ([]*Member, int, error) {
 
 	offset := (pageIndex - 1) * pageSize
 
-	totalCount, err := o.QueryTable(m.TableNameWithPrefix()).Count()
+	totalCount, err := o.QueryTable(m).Count()
 
 	if err != nil {
 		return members, 0, err
 	}
 
-	_, err = o.QueryTable(m.TableNameWithPrefix()).OrderBy("-member_id").Offset(offset).Limit(pageSize).All(&members)
+	_, err = o.QueryTable(m).OrderBy("-member_id").Offset(offset).Limit(pageSize).All(&members)
 
 	if err != nil {
 		return members, 0, err
@@ -558,7 +606,7 @@ func (m *Member) IsAdministrator() bool {
 func (m *Member) FindByFieldFirst(field string, value interface{}) (*Member, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter(field, value).OrderBy("-member_id").One(m)
+	err := o.QueryTable(m).Filter(field, value).OrderBy("-member_id").One(m)
 
 	return m, err
 }
@@ -627,73 +675,73 @@ func (m *Member) Delete(oldId int, newId int) error {
 	if err != nil {
 		return err
 	}
-	_, err = o.Raw("DELETE FROM md_dingtalk_accounts WHERE member_id = ?", oldId).Exec()
+	_, err = o.Raw("DELETE FROM " + siteTable("dingtalk_accounts") + " WHERE member_id = ?", oldId).Exec()
 	if err != nil {
 		o.Rollback()
 		return err
 	}
-	_, err = o.Raw("DELETE FROM md_workweixin_accounts WHERE member_id = ?", oldId).Exec()
-	if err != nil {
-		o.Rollback()
-		return err
-	}
-
-	_, err = o.Raw("DELETE FROM md_members WHERE member_id = ?", oldId).Exec()
-	if err != nil {
-		o.Rollback()
-		return err
-	}
-	_, err = o.Raw("UPDATE md_attachment SET create_at = ? WHERE create_at = ?", newId, oldId).Exec()
-
+	_, err = o.Raw("DELETE FROM " + siteTable("workweixin_accounts") + " WHERE member_id = ?", oldId).Exec()
 	if err != nil {
 		o.Rollback()
 		return err
 	}
 
-	_, err = o.Raw("UPDATE md_books SET member_id = ? WHERE member_id = ?", newId, oldId).Exec()
+	_, err = o.Raw("DELETE FROM " + siteTable("members") + " WHERE member_id = ?", oldId).Exec()
 	if err != nil {
 		o.Rollback()
 		return err
 	}
-	_, err = o.Raw("UPDATE md_document_history SET member_id=? WHERE member_id = ?", newId, oldId).Exec()
-	if err != nil {
-		o.Rollback()
-		return err
-	}
-	_, err = o.Raw("UPDATE md_document_history SET modify_at=? WHERE modify_at = ?", newId, oldId).Exec()
-	if err != nil {
-		o.Rollback()
-		return err
-	}
-	_, err = o.Raw("UPDATE md_documents SET member_id = ? WHERE member_id = ?;", newId, oldId).Exec()
-	if err != nil {
-		o.Rollback()
-		return err
-	}
-	_, err = o.Raw("UPDATE md_documents SET modify_at = ? WHERE modify_at = ?", newId, oldId).Exec()
-	if err != nil {
-		o.Rollback()
-		return err
-	}
-	_, err = o.Raw("UPDATE md_blogs SET member_id = ? WHERE member_id = ?;", newId, oldId).Exec()
+	_, err = o.Raw("UPDATE " + siteTable("attachment") + " SET create_at = ? WHERE create_at = ?", newId, oldId).Exec()
 
 	if err != nil {
 		o.Rollback()
 		return err
 	}
-	_, err = o.Raw("UPDATE md_blogs SET modify_at = ? WHERE modify_at = ?", newId, oldId).Exec()
+
+	_, err = o.Raw("UPDATE " + siteTable("books") + " SET member_id = ? WHERE member_id = ?", newId, oldId).Exec()
+	if err != nil {
+		o.Rollback()
+		return err
+	}
+	_, err = o.Raw("UPDATE " + siteTable("document_history") + " SET member_id=? WHERE member_id = ?", newId, oldId).Exec()
+	if err != nil {
+		o.Rollback()
+		return err
+	}
+	_, err = o.Raw("UPDATE " + siteTable("document_history") + " SET modify_at=? WHERE modify_at = ?", newId, oldId).Exec()
+	if err != nil {
+		o.Rollback()
+		return err
+	}
+	_, err = o.Raw("UPDATE " + siteTable("documents") + " SET member_id = ? WHERE member_id = ?;", newId, oldId).Exec()
+	if err != nil {
+		o.Rollback()
+		return err
+	}
+	_, err = o.Raw("UPDATE " + siteTable("documents") + " SET modify_at = ? WHERE modify_at = ?", newId, oldId).Exec()
+	if err != nil {
+		o.Rollback()
+		return err
+	}
+	_, err = o.Raw("UPDATE " + siteTable("blogs") + " SET member_id = ? WHERE member_id = ?;", newId, oldId).Exec()
+
+	if err != nil {
+		o.Rollback()
+		return err
+	}
+	_, err = o.Raw("UPDATE " + siteTable("blogs") + " SET modify_at = ? WHERE modify_at = ?", newId, oldId).Exec()
 	if err != nil {
 		o.Rollback()
 		return err
 	}
 
-	_, err = o.Raw("UPDATE md_templates SET modify_at = ? WHERE modify_at = ?", newId, oldId).Exec()
+	_, err = o.Raw("UPDATE " + siteTable("templates") + " SET modify_at = ? WHERE modify_at = ?", newId, oldId).Exec()
 	if err != nil {
 		o.Rollback()
 		return err
 	}
 
-	_, err = o.Raw("UPDATE md_templates SET member_id = ? WHERE member_id = ?", newId, oldId).Exec()
+	_, err = o.Raw("UPDATE " + siteTable("templates") + " SET member_id = ? WHERE member_id = ?", newId, oldId).Exec()
 	if err != nil {
 		o.Rollback()
 		return err
@@ -715,7 +763,7 @@ func (m *Member) Delete(oldId int, newId int) error {
 	//}
 	var relationshipList []*Relationship
 
-	_, err = o.QueryTable(NewRelationship().TableNameWithPrefix()).Filter("member_id", oldId).Limit(math.MaxInt32).All(&relationshipList)
+	_, err = o.QueryTable(NewRelationship()).Filter("member_id", oldId).Limit(math.MaxInt32).All(&relationshipList)
 
 	if err == nil {
 		for _, relationship := range relationshipList {
@@ -723,7 +771,7 @@ func (m *Member) Delete(oldId int, newId int) error {
 			if relationship.RoleId == 0 {
 				rel := NewRelationship()
 
-				err = o.QueryTable(relationship.TableNameWithPrefix()).Filter("book_id", relationship.BookId).Filter("member_id", newId).One(rel)
+				err = o.QueryTable(relationship).Filter("book_id", relationship.BookId).Filter("member_id", newId).One(rel)
 				if err == nil {
 					if _, err := o.Delete(relationship); err != nil {
 						logs.Error(err)

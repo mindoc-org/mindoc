@@ -51,7 +51,7 @@ func NewMigration() *Migration {
 func (m *Migration) FindFirst() (*Migration, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).OrderBy("-migration_id").One(m)
+	err := o.QueryTable(m).OrderBy("-migration_id").One(m)
 
 	return m, err
 }

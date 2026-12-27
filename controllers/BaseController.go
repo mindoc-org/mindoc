@@ -112,7 +112,6 @@ func (c *BaseController) Prepare() {
 	if c.Member != nil {
 		c.Data["Member"] = c.Member
 	}
-	conf.BaseUrl = c.BaseUrl()
 	c.Data["BaseUrl"] = c.BaseUrl()
 
 	if options, err := models.NewOption().All(); err == nil {
@@ -221,15 +220,10 @@ func (c *BaseController) ExecuteViewPathTemplate(tplName string, data interface{
 }
 
 func (c *BaseController) BaseUrl() string {
-	baseUrl := web.AppConfig.DefaultString("baseurl", "")
-	if baseUrl != "" {
-		if strings.HasSuffix(baseUrl, "/") {
-			baseUrl = strings.TrimSuffix(baseUrl, "/")
-		}
-	} else {
-		baseUrl = c.Ctx.Input.Scheme() + "://" + c.Ctx.Request.Host
+	if base := conf.SiteURL(); base != "" {
+		return base
 	}
-	return baseUrl
+	return c.Ctx.Input.Scheme() + "://" + c.Ctx.Request.Host
 }
 
 // 显示错误信息页面.
@@ -240,7 +234,7 @@ func (c *BaseController) ShowErrorPage(errCode int, errMsg string) {
 	c.Data["ErrorCode"] = errCode
 
 	var buf bytes.Buffer
-	exeData := map[string]interface{}{"ErrorMessage": errMsg, "ErrorCode": errCode, "BaseUrl": conf.BaseUrl, "Lang": c.Lang}
+	exeData := map[string]interface{}{"ErrorMessage": errMsg, "ErrorCode": errCode, "BaseUrl": c.BaseUrl(), "Lang": c.Lang}
 
 	if err := web.ExecuteViewPathTemplate(&buf, "errors/error.tpl", web.BConfig.WebConfig.ViewsPath, exeData); err != nil {
 		c.Abort("500")

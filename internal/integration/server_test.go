@@ -20,9 +20,7 @@ import (
 	"testing"
 	"time"
 
-	beegoCache "github.com/beego/beego/v2/client/cache"
 	_ "github.com/mattn/go-sqlite3"
-	"github.com/mindoc-org/mindoc/cache"
 )
 
 func check(t *testing.T, err error) {
@@ -84,7 +82,7 @@ func startServer(t *testing.T, dir string, public bool, extraEnv ...string) (str
 	check(t, err)
 	if public {
 		// Start with an existing installation predating published Markdown snapshots.
-		_, err = db.Exec("ALTER TABLE md_documents DROP COLUMN published_markdown; ALTER TABLE md_members DROP COLUMN session_migration; DROP TABLE md_auth2_flow")
+		_, err = db.Exec("ALTER TABLE md_documents DROP COLUMN published_markdown")
 		check(t, err)
 	}
 	_, err = db.Exec(`
@@ -250,7 +248,7 @@ func TestDocumentLifecycle(t *testing.T) {
 	post(api, content, 6005)
 	content.Set("cover", "yes")
 	post(api, content, 0)
-	// Wait on the database-backed API and cache before requesting the read page.
+	// Wait on the database-backed API before requesting the read page.
 	type document struct {
 		Release, Markdown, Content, Identify string
 	}
@@ -260,23 +258,16 @@ func TestDocumentLifecycle(t *testing.T) {
 		check(t, json.Unmarshal([]byte(request(api, nil, 200)), &result))
 		return result.Data
 	}
-	cachePath := filepath.Join(dir, "runtime/cache/beego-sha256")
-	config, err := json.Marshal(map[string]string{"CachePath": cachePath, "DirectoryLevel": "2", "FileSuffix": ".bin"})
-	check(t, err)
-	reader := beegoCache.NewFileCache()
-	check(t, reader.StartAndGC(string(config)))
-	cache.Init(reader)
 	waitPublished := func(marker string) {
 		t.Helper()
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			doc := load()
-			var cached document
-			if strings.Contains(doc.Release, marker) && cache.Get("Document.Id.1", &cached) == nil && cached.Release == doc.Release {
+			if strings.Contains(doc.Release, marker) {
 				return
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("document and file cache did not converge on %q", marker)
+				t.Fatalf("document did not publish %q", marker)
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
@@ -289,12 +280,12 @@ func TestDocumentLifecycle(t *testing.T) {
 	if load().Markdown != "# 回归测试" {
 		t.Fatal("saved Markdown missing")
 	}
-	// Distinguish a cache hit from the database fallback.
+	// A second publisher may update the release without advancing the draft version.
 	_, err = db.Exec("UPDATE md_documents SET release='database-only' WHERE document_id=1")
 	check(t, err)
 	page := request("/docs/mindoc/1", nil, 200)
-	if !strings.Contains(page, "MinDoc &amp; Go") || strings.Contains(page, "database-only") {
-		t.Fatal("read page did not use the published cache entry")
+	if !strings.Contains(page, "database-only") || strings.Contains(page, "publishedmarker") {
+		t.Fatal("read page used a withdrawn publication")
 	}
 	content.Set("html", "<p>更新后的正文</p>")
 	post(api, content, 0)
@@ -645,6 +636,48 @@ func TestLinkedPublication(t *testing.T) {
 	}
 	post("/manage/blogs/setting/", url.Values{"title": {"visibilitytest"}}, 0)
 	post("/manage/blogs/edit/", url.Values{"blogId": {"2"}, "content": {"limitedbody"}, "htmlContent": {"<p>limitedbody</p>"}}, 0)
+	// Changes made by a different instance may leave a public cache entry
+	// behind. Check the real anonymous route, even with an unchanged version.
+	if !bytes.Contains(get(reader, "/blog-2.html"), []byte("limitedbody")) {
+		t.Fatal("public blog did not load")
+	}
+	for _, status := range []string{"private", "draft", "password"} {
+		_, err := db.Exec("UPDATE md_blogs SET blog_status=?, password='test' WHERE blog_id=2", status)
+		check(t, err)
+		if bytes.Contains(get(reader, "/blog-2.html"), []byte("limitedbody")) {
+			t.Fatalf("cached blog remained public after change to %s", status)
+		}
+	}
+	// The owner changes the password after a reader has unlocked the article.
+	guestJar, err := cookiejar.New(nil)
+	check(t, err)
+	guest := &http.Client{Jar: guestJar, Timeout: 10 * time.Second}
+	defer guest.CloseIdleConnections()
+	check(t, os.WriteFile(filepath.Join(dir, "attachment.txt"), []byte("protected attachment"), 0600))
+	_, err = db.Exec(`INSERT INTO md_attachment(attachment_id,book_id,document_id,file_name,file_path,file_size,http_path,file_ext,create_time,create_at)
+	VALUES (901,0,2,'attachment.txt','attachment.txt',20,'','txt',CURRENT_TIMESTAMP,1)`)
+	check(t, err)
+	unlock := func(password string) {
+		t.Helper()
+		res, err := guest.PostForm(base+"/blog-2.html", url.Values{"password": {password}})
+		check(t, err)
+		res.Body.Close()
+		if !bytes.Contains(get(guest, "/blog-2.html"), []byte("limitedbody")) || string(get(guest, "/blog-attach/2/901")) != "protected attachment" {
+			t.Fatal("correct password did not unlock content")
+		}
+	}
+	unlock("test")
+	post("/manage/blogs/setting/", url.Values{"id": {"2"}, "title": {"visibilitytest"}, "status": {"password"}, "password": {"changed"}}, 0)
+	if bytes.Contains(get(guest, "/blog-2.html"), []byte("limitedbody")) {
+		t.Error("old password grant still reads article")
+	}
+	res, err := guest.Get(base + "/blog-attach/2/901")
+	check(t, err)
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Errorf("old password grant download: %d", res.StatusCode)
+	}
+	unlock("changed")
 	const search = "/api/search-v2?keyword=visibilitytest"
 	for _, status := range []string{"password", "private", "draft"} {
 		post("/manage/blogs/setting/", url.Values{"id": {"2"}, "title": {"visibilitytest"}, "status": {status}, "password": {"test"}}, 0)
@@ -761,6 +794,70 @@ func TestLinkedPublication(t *testing.T) {
 	}
 	_, err = db.Exec("UPDATE md_books SET privately_owned=0, book_password='', private_token='' WHERE book_id=1")
 	check(t, err)
+	// A standalone article can have the same ID as the linked document.
+	check(t, os.WriteFile(filepath.Join(dir, "linked.txt"), []byte("linked attachment"), 0600))
+	_, err = db.Exec(`INSERT INTO md_attachment(attachment_id,book_id,document_id,file_name,file_path,file_size,http_path,file_ext,create_time,create_at)
+    VALUES (902,0,?,'attachment.txt','attachment.txt',20,'','txt',CURRENT_TIMESTAMP,1),
+           (903,1,?,'linked.txt','linked.txt',17,'','txt',CURRENT_TIMESTAMP,1)`, id, id)
+	check(t, err)
+	status := func(client *http.Client, path string, expected int) {
+		t.Helper()
+		r, err := client.Get(base + path)
+		check(t, err)
+		defer r.Body.Close()
+		if r.StatusCode != expected {
+			t.Fatalf("%s returned %d, want %d", path, r.StatusCode, expected)
+		}
+	}
+	status(editor, "/blog-attach/1/902", 404)
+	post("/api/attach/remove/", url.Values{"attach_id": {"902"}}, 6002)
+	status(editor, "/blog-attach/1/903", 200)
+	_, err = db.Exec("UPDATE md_members SET role=2 WHERE member_id=1; UPDATE md_relationship SET role_id=3 WHERE member_id=1 AND book_id=1")
+	check(t, err)
+	status(editor, "/manage/blogs/edit/1", 404)
+	post("/manage/blogs/setting/", url.Values{"id": {"1"}, "title": {"detach"}, "blog_type": {"0"}}, 6003)
+	post("/manage/blogs/upload", url.Values{"blogId": {"1"}}, 6011)
+	post("/manage/blogs/attach/1", url.Values{"attach_id": {"903"}}, 6003)
+	save("revoked", "<p>revoked</p>", 6002)
+	_, err = db.Exec("UPDATE md_relationship SET role_id=2 WHERE member_id=1 AND book_id=1")
+	check(t, err)
+	status(editor, "/manage/blogs/edit/1", 200)
+	post("/manage/blogs/attach/1", url.Values{"attach_id": {"903"}}, 0)
+	status(editor, "/blog-attach/1/903", 404)
+	if _, err := os.Stat(filepath.Join(dir, "linked.txt")); !os.IsNotExist(err) {
+		t.Error("linked attachment still on disk", err)
+	}
+	_, err = db.Exec("UPDATE md_members SET role=0 WHERE member_id=1; UPDATE md_relationship SET role_id=0 WHERE member_id=1 AND book_id=1")
+	check(t, err)
+	_, err = db.Exec("UPDATE md_documents SET document_name=? WHERE document_id=?", "A <B> & C", parent)
+	check(t, err)
+	navigation := func() string {
+		t.Helper()
+		req, err := http.NewRequest("GET", base+paths[0], nil)
+		check(t, err)
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		resp, err := editor.Do(req)
+		check(t, err)
+		defer resp.Body.Close()
+		var page struct{ Data struct{ Body string } }
+		check(t, json.NewDecoder(resp.Body).Decode(&page))
+		if !strings.Contains(page.Data.Body, "wiki-bottom-left") {
+			t.Fatal("missing navigation")
+		}
+		return page.Data.Body
+	}
+	if !strings.Contains(navigation(), "A &lt;B&gt; &amp; C") {
+		t.Fatal("previous title is not displayed as text")
+	}
+	// Missing directory entries must not fall back to the first item's neighbours.
+	_, err = db.Exec("UPDATE md_documents SET parent_id=99999 WHERE document_id=?", id)
+	check(t, err)
+	if strings.Contains(navigation(), "/docs/mindoc/") {
+		t.Fatal("orphan document linked to unrelated neighbours")
+	}
+	_, err = db.Exec("UPDATE md_documents SET parent_id=? WHERE document_id=?", parent, id)
+	check(t, err)
+	status(editor, paths[0], 200)
 	// More terms than SQLite permits in a single parameter list.
 	_, err = db.Exec(`WITH RECURSIVE terms(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM terms WHERE n<33000)
 		INSERT INTO md_t_content_reverse_index(id,word,content_type,content_id,word_count)
@@ -925,6 +1022,9 @@ func TestArchiveAndRememberedLogin(t *testing.T) {
 			if total != 4 || target == source || !strings.Contains(md, "/"+target+"?q=test#part") {
 				t.Fatal("wrong import links", md)
 			}
+			legacy := "\n[legacy](" + base + "/docs/collision/" + target + "#old) [external](https://other.example/docs/collision/" + target + ")"
+			_, err = db.Exec("UPDATE md_documents SET markdown=markdown||? WHERE document_name='collision'", legacy)
+			check(t, err)
 			res, err := client.Get(base + "/export/collision?output=markdown")
 			check(t, err)
 			raw, err := io.ReadAll(res.Body)
@@ -942,6 +1042,9 @@ func TestArchiveAndRememberedLogin(t *testing.T) {
 				contents[filepath.Base(file.Name)] = string(data)
 			}
 			offline := contents[source]
+			if !strings.Contains(offline, "[legacy]("+target+"#old)") || !strings.Contains(offline, "[external](https://other.example/") {
+				t.Fatal("legacy links changed", offline)
+			}
 			if !strings.Contains(offline, "[section]("+target+"?q=test#part)") || !strings.Contains(offline, "[![img](uploads/") || contents["my photo.png"] != "image data" {
 				t.Fatal("offline link or image lost", contents)
 			}

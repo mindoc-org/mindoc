@@ -67,7 +67,7 @@ func (p *Option) InsertOrUpdate() error {
 
 	var err error
 
-	if p.OptionId > 0 || o.QueryTable(p.TableNameWithPrefix()).Filter("option_name", p.OptionName).Exist() {
+	if p.OptionId > 0 || o.QueryTable(p).Filter("option_name", p.OptionName).Exist() {
 		_, err = o.Update(p)
 	} else {
 		_, err = o.Insert(p)
@@ -87,7 +87,7 @@ func (p *Option) All() ([]*Option, error) {
 	o := orm.NewOrm()
 	var options []*Option
 
-	_, err := o.QueryTable(p.TableNameWithPrefix()).All(&options)
+	_, err := o.QueryTable(p).All(&options)
 
 	if err != nil {
 		return options, err
