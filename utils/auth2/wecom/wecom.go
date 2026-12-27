@@ -18,9 +18,8 @@ import (
 const (
 	AppName = "workwx"
 
-	auth2Url      = "https://open.weixin.qq.com/connect/oauth2/authorize"
-	ssoUrl        = "https://login.work.weixin.qq.com/wwlogin/sso/login"
-	callbackState = "mindoc"
+	auth2Url = "https://open.weixin.qq.com/connect/oauth2/authorize"
+	ssoUrl   = "https://login.work.weixin.qq.com/wwlogin/sso/login"
 )
 
 type BasicResponse struct {
@@ -90,7 +89,7 @@ type AccessToken struct {
 	AccessToken string `json:"access_token"`
 	ExpiresIn   int    `json:"expires_in"`
 
-	createTime time.Time `json:"create_time"`
+	createTime time.Time
 }
 
 func (a AccessToken) GetToken() string {
@@ -174,25 +173,18 @@ func (c *WorkWechatClient) SetAccessToken(token auth2.IAccessToken) {
 	return
 }
 
-func (c *WorkWechatClient) BuildURL(callback string, isAppBrowser bool) string {
+func (c *WorkWechatClient) BuildURL(callback, state string, isAppBrowser bool) string {
 	var endpoint string
 	if isAppBrowser {
 		// 企业微信内-网页授权登录
 		urlFmt := "%s?appid=%s&agentid=%s&redirect_uri=%s&response_type=code&scope=snsapi_privateinfo&state=%s#wechat_redirect"
-		endpoint = fmt.Sprintf(urlFmt, auth2Url, c.CorpId, c.AppId, url.PathEscape(callback), callbackState)
+		endpoint = fmt.Sprintf(urlFmt, auth2Url, c.CorpId, c.AppId, url.QueryEscape(callback), state)
 	} else {
 		// 浏览器内-扫码授权登录
 		urlFmt := "%s?login_type=CorpApp&appid=%s&agentid=%s&redirect_uri=%s&state=%s"
-		endpoint = fmt.Sprintf(urlFmt, ssoUrl, c.CorpId, c.AppId, url.PathEscape(callback), callbackState)
+		endpoint = fmt.Sprintf(urlFmt, ssoUrl, c.CorpId, c.AppId, url.QueryEscape(callback), state)
 	}
 	return endpoint
-}
-
-func (c *WorkWechatClient) ValidateCallback(state string) error {
-	if state != callbackState {
-		return errors.New("auth2.state.wrong")
-	}
-	return nil
 }
 
 func (c *WorkWechatClient) getUserId(ctx context.Context, code string) (UserIdResponse, error) {

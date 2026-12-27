@@ -491,16 +491,16 @@ func (item *Document) processRelease(input string) (string, error) {
 	docQuery.Find("img").Each(func(i int, selection *goquery.Selection) {
 
 		if src, ok := selection.Attr("src"); ok {
-			src = strings.TrimSpace(strings.ToLower(src))
+			src = strings.TrimSpace(src)
 			//过滤掉没有链接的图片标签
-			if src == "" || strings.HasPrefix(src, "data:text/html") {
+			if src == "" || strings.HasPrefix(strings.ToLower(src), "data:text/html") {
 				selection.Remove()
 				return
 			}
 
 			//设置图片为CDN地址
 			if cdnimg != "" && strings.HasPrefix(src, "/uploads/") {
-				selection.SetAttr("src", utils.JoinURI(cdnimg, src))
+				selection.SetAttr("src", strings.TrimRight(cdnimg, "/")+src)
 			}
 
 		}

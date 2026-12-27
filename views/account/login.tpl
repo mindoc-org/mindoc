@@ -188,7 +188,7 @@
                 return false;
             } else {
                 $.ajax({
-                    url: "{{urlfor "AccountController.Login" "url" .url}}",
+                    url: "{{urlfor "AccountController.Login" "url" (urlquery .url)}}",
                     data: $("form").serializeArray(),
                     dataType: "json",
                     type: "POST",

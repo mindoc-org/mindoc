@@ -85,7 +85,8 @@ func ModifyPassword() {
 		}
 		member.Password = pwd
 
-		err = member.Update("password")
+		member.SessionMigration = ""
+		err = member.Update("password", "session_migration")
 		if err != nil {
 			fmt.Println("Failed to change password:", err)
 			os.Exit(1)

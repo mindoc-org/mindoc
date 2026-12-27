@@ -1040,9 +1040,7 @@ var DomElement = function () {
     if (!val) {
       // 获取 text
       var elem = this.elems[0];
-      return elem.innerHTML.replace(/<[^>]+>/g, function () {
-        return '';
-      });
+      return elem.textContent;
     } else {
       var _context14;
 
@@ -1744,7 +1742,7 @@ function EMPTY_FN() {}
 
 exports.EMPTY_FN = EMPTY_FN; //用于校验是否为url格式字符串
 
-exports.urlRegex = /^(http|ftp|https):\/\/[\w\-_]+(\.[\w\-_]+)+([\w\-.,@?^=%&amp;:/~+#]*[\w\-@?^=%&amp;/~+#])?/; // 编辑器为了方便继续输入/换行等原因 主动生成的空标签
+exports.urlRegex = /^(http|https):\/\/[\w\-_]+(\.[\w\-_]+)+([\w\-.,@?^=%&amp;:/~+#]*[\w\-@?^=%&amp;/~+#])?/; // 编辑器为了方便继续输入/换行等原因 主动生成的空标签
 
 exports.EMPTY_P = '<p data-we-empty-p=""><br></p>'; // 用于校验dom中最后 由编辑器主动生成的空标签结构
 
@@ -6659,6 +6657,7 @@ function getPasteImgs(e) {
 }
 
 exports.getPasteImgs = getPasteImgs;
+exports.uploadedPastes = new WeakSet();
 
 /***/ }),
 /* 136 */
@@ -10940,6 +10939,7 @@ exports["default"] = {
               链接: '链接',
               链接文字: '链接文字',
               取消链接: '取消链接',
+              协议无效: '不支持此链接协议',
               查看链接: '查看链接'
             },
             video: {
@@ -11079,6 +11079,7 @@ exports["default"] = {
               链接: 'link',
               链接文字: 'link text',
               取消链接: 'unlink',
+              协议无效: 'Unsupported link protocol',
               查看链接: 'view links'
             },
             video: {
@@ -12044,7 +12045,9 @@ var Text = function () {
     } // 有 val ，则是设置 text
 
 
-    $textElem.text("<p>" + val + "</p>"); // 初始化选区，将光标定位到内容尾部
+    var paragraph = document.createElement('p');
+    paragraph.textContent = val;
+    $textElem.html(paragraph.outerHTML); // 初始化选区，将光标定位到内容尾部
 
     editor.initSelection();
   };
@@ -12987,6 +12990,16 @@ function pasteTextHtml(editor, pasteEvents) {
       } else {
         var html = formatHtml(pasteHtml); // 如果是段落，为了兼容 firefox 和 chrome差异，自定义插入
 
+        // A clipboard image can also arrive as HTML wrapped in a paragraph
+        // or a link. Only ignore that copy when the upload handler ran.
+        if (paste_event_1.uploadedPastes.has(e)) {
+          var fragment = document.createElement('template');
+          fragment.innerHTML = html;
+          if (fragment.content.querySelectorAll('img').length === 1 &&
+              !fragment.content.textContent.trim() &&
+              !fragment.content.querySelector(':not(img):not(p):not(div):not(span):not(a):not(br):not(b):not(strong):not(i):not(em)')) return;
+        }
+
         if (isParagraphHtml(html)) {
           var $textEl = editor.$textElem;
           editor.cmd["do"]('insertHTML', html); // 全选的情况下覆盖原有内容
@@ -13002,14 +13015,7 @@ function pasteTextHtml(editor, pasteEvents) {
             $topElem.remove();
           }
         } else {
-          // 如果用户从百度等网站点击复制得到的图片是一串img标签且待src的http地址
-          // 见 https://github.com/wangeditor-team/wangEditor/issues/3119
-          // 如果是走用户定义的图片上传逻辑
-          var isHasOnlyImgEleReg = /^<img [^>]*src=['"]([^'"]+)[^>]*>$/g;
-
-          if (!isHasOnlyImgEleReg.test(html)) {
-            editor.cmd["do"]('insertHTML', html);
-          }
+          editor.cmd["do"]('insertHTML', html);
         }
       }
     } catch (ex) {
@@ -13039,209 +13045,52 @@ exports["default"] = pasteTextHtml;
  * @author wangfupeng
  */
 
-var _interopRequireDefault = __webpack_require__(0);
+Object.defineProperty(exports, "__esModule", {value: true});
+var tags = __webpack_require__(308);
 
-var _defineProperty = _interopRequireDefault(__webpack_require__(1));
-
-var _trim = _interopRequireDefault(__webpack_require__(16));
-
-var _forEach = _interopRequireDefault(__webpack_require__(4));
-
-var _includes = _interopRequireDefault(__webpack_require__(46));
-
-(0, _defineProperty["default"])(exports, "__esModule", {
-  value: true
-});
-
-var tslib_1 = __webpack_require__(2);
-
-var tags_1 = __webpack_require__(308);
-
-var simplehtmlparser_js_1 = tslib_1.__importDefault(__webpack_require__(312));
-/**
- * 过滤掉空 span
- * @param html html
- */
-
-
-function filterEmptySpan(html) {
-  var regForReplace = /<span>.*?<\/span>/gi;
-  var regForMatch = /<span>(.*?)<\/span>/;
-  return html.replace(regForReplace, function (s) {
-    // s 是单个 span ，如 <span>文字</span>
-    var result = s.match(regForMatch);
-    if (result == null) return '';
-    return result[1];
-  });
-}
-/**
- * 是否忽略标签
- * @param tag tag
- * @param ignoreImg 是否忽略 img 标签
- */
-
-
-function isIgnoreTag(tag, ignoreImg) {
-  var _context;
-
-  tag = (0, _trim["default"])(_context = tag.toLowerCase()).call(_context); // 忽略的标签
-
-  if (tags_1.IGNORE_TAGS.has(tag)) {
-    return true;
-  } // 是否忽略图片
-
-
-  if (ignoreImg) {
-    if (tag === 'img') {
-      return true;
+// Parse clipboard HTML in an inert template. Rebuild the supported attributes
+// with DOM operations so quoted values and text keep their original boundaries.
+exports.default = function parseHtml(html, filterStyle, ignoreImg) {
+  var template = document.createElement('template');
+  template.innerHTML = html;
+  // Clipboard fragment markers are not content.
+  var comments = document.createTreeWalker(template.content, NodeFilter.SHOW_COMMENT);
+  var comment = comments.nextNode();
+  while (comment) {
+    var nextComment = comments.nextNode();
+    comment.remove();
+    comment = nextComment;
+  }
+  var elements = template.content.querySelectorAll('*');
+  for (var i = elements.length - 1; i >= 0; i--) {
+    var el = elements[i], tag = el.localName;
+    if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml' ||
+        /^(script|style|link|meta|title|base|iframe|object|embed|template|noscript|noembed|noframes|xmp|plaintext)$/.test(tag) ||
+        (ignoreImg && tag === 'img')) {
+      el.remove();
+      continue;
     }
-  }
-
-  return false;
-}
-/**
- * 为 tag 生成 html 字符串，开始部分
- * @param tag tag
- * @param attrs 属性
- */
-
-
-function genStartHtml(tag, attrs) {
-  var result = ''; // tag < 符号
-
-  result = "<" + tag; // 拼接属性
-
-  var attrStrArr = [];
-  (0, _forEach["default"])(attrs).call(attrs, function (attr) {
-    attrStrArr.push(attr.name + "=\"" + attr.value + "\"");
-  });
-
-  if (attrStrArr.length > 0) {
-    result = result + ' ' + attrStrArr.join(' ');
-  } // tag > 符号
-
-
-  var isEmpty = tags_1.EMPTY_TAGS.has(tag); // 没有子节点或文本的标签，如 img
-
-  result = result + (isEmpty ? '/' : '') + '>';
-  return result;
-}
-/**
- * 为 tag 生成 html 字符串，结尾部分
- * @param tag tag
- */
-
-
-function genEndHtml(tag) {
-  return "</" + tag + ">";
-}
-/**
- * 处理粘贴的 html
- * @param html html 字符串
- * @param filterStyle 是否过滤 style 样式
- * @param ignoreImg 是否忽略 img 标签
- */
-
-
-function parseHtml(html, filterStyle, ignoreImg) {
-  if (filterStyle === void 0) {
-    filterStyle = true;
-  }
-
-  if (ignoreImg === void 0) {
-    ignoreImg = false;
-  }
-
-  var resultArr = []; // 存储结果，数组形式，最后再 join
-  // 当前正在处理的标签，以及记录和清除的方法
-
-  var CUR_TAG = '';
-
-  function markTagStart(tag) {
-    tag = (0, _trim["default"])(tag).call(tag);
-    if (!tag) return;
-    if (tags_1.EMPTY_TAGS.has(tag)) return; // 内容为空的标签，如 img ，不用记录
-
-    CUR_TAG = tag;
-  }
-
-  function markTagEnd() {
-    CUR_TAG = '';
-  } // 能通过 'text/html' 格式获取 html
-
-
-  var htmlParser = new simplehtmlparser_js_1["default"]();
-  htmlParser.parse(html, {
-    startElement: function startElement(tag, attrs) {
-      // 首先，标记开始
-      markTagStart(tag); // 忽略的标签
-
-      if (isIgnoreTag(tag, ignoreImg)) {
-        return;
-      } // 找出该标签必须的属性（其他的属性忽略）
-
-
-      var necessaryAttrKeys = tags_1.NECESSARY_ATTRS.get(tag) || [];
-      var attrsForTag = [];
-      (0, _forEach["default"])(attrs).call(attrs, function (attr) {
-        // 属性名
-        var name = attr.name; // style 单独处理
-
-        if (name === 'style') {
-          // 保留 style 样式
-          if (!filterStyle) {
-            attrsForTag.push(attr);
-          }
-
-          return;
-        } // 除了 style 之外的其他属性
-
-
-        if ((0, _includes["default"])(necessaryAttrKeys).call(necessaryAttrKeys, name) === false) {
-          // 不是必须的属性，忽略
-          return;
+    var allowed = tags.NECESSARY_ATTRS.get(tag) || [];
+    for (var j = el.attributes.length - 1; j >= 0; j--) {
+      var attr = el.attributes[j], name = attr.name;
+      if (name === 'style' && filterStyle === false) continue;
+      if (allowed.indexOf(name) < 0) {
+        el.removeAttribute(name);
+      } else if (name === 'src' || name === 'href') {
+        var value = attr.value.replace(/[\u0000-\u0020\u007f]/g, '');
+        if (/^[^/?#]*:/.test(value) && !/^(https?:|mailto:|tel:)/i.test(value) &&
+            !(name === 'src' && /^data:image\/(?:jpeg|png|gif|webp);base64,/i.test(value))) {
+          el.removeAttribute(name);
         }
-
-        attrsForTag.push(attr);
-      }); // 拼接为 HTML 标签
-
-      var html = genStartHtml(tag, attrsForTag);
-      resultArr.push(html);
-    },
-    characters: function characters(str) {
-      if (!str) {
-        return;
-      } // 忽略的标签
-
-
-      if (isIgnoreTag(CUR_TAG, ignoreImg)) return;
-      resultArr.push(str);
-    },
-    endElement: function endElement(tag) {
-      // 忽略的标签
-      if (isIgnoreTag(tag, ignoreImg)) {
-        return;
-      } // 拼接为 HTML 标签
-
-
-      var html = genEndHtml(tag);
-      resultArr.push(html); // 最后，标记结束
-
-      markTagEnd();
-    },
-    comment: function comment(str) {
-      /* 注释，不做处理 */
-      markTagStart(str);
+      }
     }
-  });
-  var result = resultArr.join(''); // 转换为字符串
-  // 过滤掉空 span 标签
-
-  result = filterEmptySpan(result);
-  return result;
-}
-
-exports["default"] = parseHtml;
+    if ((tag === 'span' && !el.attributes.length) || tags.IGNORE_TAGS.has(tag) || tag.indexOf('-') !== -1) {
+      while (el.firstChild) el.parentNode.insertBefore(el.firstChild, el);
+      el.remove();
+    }
+  }
+  return template.innerHTML;
+};
 
 /***/ }),
 /* 308 */
@@ -13375,119 +13224,7 @@ var handler ={
 };
 */
 
-function SimpleHtmlParser() {}
-
-SimpleHtmlParser.prototype = {
-    handler: null,
-
-    // regexps
-
-    startTagRe: /^<([^>\s\/]+)((\s+[^=>\s]+(\s*=\s*((\"[^"]*\")|(\'[^']*\')|[^>\s]+))?)*)\s*\/?\s*>/m,
-    endTagRe: /^<\/([^>\s]+)[^>]*>/m,
-    attrRe: /([^=\s]+)(\s*=\s*((\"([^"]*)\")|(\'([^']*)\')|[^>\s]+))?/gm,
-
-    parse: function (s, oHandler) {
-        if (oHandler) this.contentHandler = oHandler
-
-        var i = 0
-        var res, lc, lm, rc, index
-        var treatAsChars = false
-        var oThis = this
-        while (s.length > 0) {
-            // Comment
-            if (s.substring(0, 4) == '<!--') {
-                index = s.indexOf('-->')
-                if (index != -1) {
-                    this.contentHandler.comment(s.substring(4, index))
-                    s = s.substring(index + 3)
-                    treatAsChars = false
-                } else {
-                    treatAsChars = true
-                }
-            }
-
-            // end tag
-            else if (s.substring(0, 2) == '</') {
-                if (this.endTagRe.test(s)) {
-                    lc = RegExp.leftContext
-                    lm = RegExp.lastMatch
-                    rc = RegExp.rightContext
-
-                    lm.replace(this.endTagRe, function () {
-                        return oThis.parseEndTag.apply(oThis, arguments)
-                    })
-
-                    s = rc
-                    treatAsChars = false
-                } else {
-                    treatAsChars = true
-                }
-            }
-            // start tag
-            else if (s.charAt(0) == '<') {
-                if (this.startTagRe.test(s)) {
-                    lc = RegExp.leftContext
-                    lm = RegExp.lastMatch
-                    rc = RegExp.rightContext
-
-                    lm.replace(this.startTagRe, function () {
-                        return oThis.parseStartTag.apply(oThis, arguments)
-                    })
-
-                    s = rc
-                    treatAsChars = false
-                } else {
-                    treatAsChars = true
-                }
-            }
-
-            if (treatAsChars) {
-                index = s.indexOf('<')
-                if (index == -1) {
-                    this.contentHandler.characters(s)
-                    s = ''
-                } else {
-                    this.contentHandler.characters(s.substring(0, index))
-                    s = s.substring(index)
-                }
-            }
-
-            treatAsChars = true
-        }
-    },
-
-    parseStartTag: function (sTag, sTagName, sRest) {
-        var attrs = this.parseAttributes(sTagName, sRest)
-        this.contentHandler.startElement(sTagName, attrs)
-    },
-
-    parseEndTag: function (sTag, sTagName) {
-        this.contentHandler.endElement(sTagName)
-    },
-
-    parseAttributes: function (sTagName, s) {
-        var oThis = this
-        var attrs = []
-        s.replace(this.attrRe, function (a0, a1, a2, a3, a4, a5, a6, a7) {
-            attrs.push(oThis.parseAttribute(sTagName, a0, a1, a2, a3, a4, a5, a6, a7))
-        })
-        return attrs
-    },
-
-    parseAttribute: function (sTagName, sAttribute, sName) {
-        var value = ''
-        if (arguments[7]) value = arguments[8]
-        else if (arguments[5]) value = arguments[6]
-        else if (arguments[3]) value = arguments[4]
-
-        var empty = !value && !arguments[3]
-        return { name: sName, value: empty ? null : value }
-    },
-}
-
-// export default SimpleHtmlParser
-module.exports = SimpleHtmlParser
-
+// Module slot retained for the bundled module numbering.
 
 /***/ }),
 /* 313 */
@@ -14808,6 +14545,12 @@ var is_active_1 = tslib_1.__importDefault(__webpack_require__(139));
 
 var util_2 = __webpack_require__(338);
 
+function escapeLinkText(value) {
+  var span = document.createElement('span');
+  span.textContent = value || '';
+  return span.innerHTML.replace(/"/g, '&quot;');
+}
+
 function default_1(editor, text, link) {
   // panel 中需要用到的id
   var inputLinkId = util_1.getRandom('input-link');
@@ -14816,7 +14559,6 @@ function default_1(editor, text, link) {
   var btnDelId = util_1.getRandom('btn-del'); // 是否显示“取消链接”
 
   var delBtnDisplay = is_active_1["default"](editor) ? 'inline-block' : 'none';
-  var $selectedLink;
   /**
    * 选中整个链接元素
    */
@@ -14827,7 +14569,6 @@ function default_1(editor, text, link) {
     if (!$linkElem) return;
     editor.selection.createRangeByElem($linkElem);
     editor.selection.restoreSelection();
-    $selectedLink = $linkElem; // 赋值给函数内全局变量
   }
   /**
    * 插入链接
@@ -14837,18 +14578,15 @@ function default_1(editor, text, link) {
 
 
   function insertLink(text, link) {
-    // fix: 修复列表下无法设置超链接的问题(替换选中文字中的标签)
-    var subStr = new RegExp(/(<\/*ul>)|(<\/*li>)|(<\/*ol>)/g);
-    text = text.replace(subStr, '');
-
-    if (is_active_1["default"](editor)) {
-      // 选区处于链接中，则选中整个菜单，再执行 insertHTML
-      selectLinkElem();
-      editor.cmd["do"]('insertHTML', "<a href=\"" + link + "\" target=\"_blank\">" + text + "</a>");
-    } else {
-      // 选区未处于链接中，直接插入即可
-      editor.cmd["do"]('insertHTML', "<a href=\"" + link + "\" target=\"_blank\">" + text + "</a>");
+    var anchor = document.createElement('a');
+    anchor.href = link;
+    if (!/^(https?:|mailto:|tel:)$/.test(anchor.protocol)) {
+      editor.config.customAlert(editor.i18next.t('menus.panelMenus.link.协议无效'), 'warning');
+      return false;
     }
+    link = escapeLinkText(link);
+    editor.cmd["do"]('insertHTML', '<a href="' + link + '" target="_blank">' + text + '</a>');
+    return true;
   }
   /**
    * 取消链接
@@ -14861,10 +14599,8 @@ function default_1(editor, text, link) {
     } // 选中整个链接
 
 
-    selectLinkElem(); // 用文本替换链接
-
-    var selectionText = $selectedLink.text();
-    editor.cmd["do"]('insertHTML', '<span>' + selectionText + '</span>');
+    selectLinkElem();
+    editor.cmd["do"]('insertHTML', util_2.linkLabel(window.getSelection(), null, ''));
   }
   /**
    * 校验链接是否合法
@@ -14896,7 +14632,7 @@ function default_1(editor, text, link) {
       // tab 的标题
       title: editor.i18next.t('menus.panelMenus.link.链接'),
       // 模板
-      tpl: "<div>\n                        <input\n                            id=\"" + inputTextId + "\"\n                            type=\"text\"\n                            class=\"block\"\n                            value=\"" + text + "\"\n                            placeholder=\"" + editor.i18next.t('menus.panelMenus.link.链接文字') + "\"/>\n                        </td>\n                        <input\n                            id=\"" + inputLinkId + "\"\n                            type=\"text\"\n                            class=\"block\"\n                            value=\"" + link + "\"\n                            placeholder=\"" + editor.i18next.t('如') + " https://...\"/>\n                        </td>\n                        <div class=\"w-e-button-container\">\n                            <button type=\"button\" id=\"" + btnOkId + "\" class=\"right\">\n                                " + editor.i18next.t('插入') + "\n                            </button>\n                            <button type=\"button\" id=\"" + btnDelId + "\" class=\"gray right\" style=\"display:" + delBtnDisplay + "\">\n                                " + editor.i18next.t('menus.panelMenus.link.取消链接') + "\n                            </button>\n                        </div>\n                    </div>",
+      tpl: "<div>\n                        <input\n                            id=\"" + inputTextId + "\"\n                            type=\"text\"\n                            class=\"block\"\n                            value=\"" + escapeLinkText(text) + "\"\n                            placeholder=\"" + editor.i18next.t('menus.panelMenus.link.链接文字') + "\"/>\n                        </td>\n                        <input\n                            id=\"" + inputLinkId + "\"\n                            type=\"text\"\n                            class=\"block\"\n                            value=\"" + escapeLinkText(link) + "\"\n                            placeholder=\"" + editor.i18next.t('如') + " https://...\"/>\n                        </td>\n                        <div class=\"w-e-button-container\">\n                            <button type=\"button\" id=\"" + btnOkId + "\" class=\"right\">\n                                " + editor.i18next.t('插入') + "\n                            </button>\n                            <button type=\"button\" id=\"" + btnDelId + "\" class=\"gray right\" style=\"display:" + delBtnDisplay + "\">\n                                " + editor.i18next.t('menus.panelMenus.link.取消链接') + "\n                            </button>\n                        </div>\n                    </div>",
       // 事件绑定
       events: [// 插入链接
       {
@@ -14905,43 +14641,14 @@ function default_1(editor, text, link) {
         fn: function fn() {
           var _context, _context2;
 
-          var _a, _b; // 获取选取
-
-
           editor.selection.restoreSelection();
-          var topNode = editor.selection.getSelectionRangeTopNodes()[0].getNode();
-          var selection = window.getSelection(); // 执行插入链接
-
           var $link = dom_core_1["default"]('#' + inputLinkId);
           var $text = dom_core_1["default"]('#' + inputTextId);
-          var link = (0, _trim["default"])(_context = $link.val()).call(_context);
-          var text = (0, _trim["default"])(_context2 = $text.val()).call(_context2);
-          var html = '';
-          if (selection && !(selection === null || selection === void 0 ? void 0 : selection.isCollapsed)) html = (_a = util_2.insertHtml(selection, topNode)) === null || _a === void 0 ? void 0 : (0, _trim["default"])(_a).call(_a); // 去除html的tag标签
-
-          var htmlText = html === null || html === void 0 ? void 0 : html.replace(/<.*?>/g, '');
-          var htmlTextLen = (_b = htmlText === null || htmlText === void 0 ? void 0 : htmlText.length) !== null && _b !== void 0 ? _b : 0; // 当input中的text的长度大于等于选区的文字时
-          // 需要判断两者相同的长度的text内容是否相同
-          // 相同则只需把多余的部分添加上去即可，否则使用input中的内容
-
-          if (htmlTextLen <= text.length) {
-            var startText = text.substring(0, htmlTextLen);
-            var endText = text.substring(htmlTextLen);
-
-            if (htmlText === startText) {
-              text = html + endText;
-            }
-          } // 链接为空，则不插入
-
-
-          if (!link) return; // 文本为空，则用链接代替
-
-          if (!text) text = link; // 校验链接是否满足用户的规则，若不满足则不插入
-
-          if (!checkLink(text, link)) return;
-          insertLink(text, link); // 返回 true，表示该事件执行完之后，panel 要关闭。否则 panel 不会关闭
-
-          return true;
+          var link = $link.val().trim();
+          var label = $text.val().trim();
+          if (!link || !checkLink(label || link, link)) return false;
+          selectLinkElem();
+          return insertLink(util_2.linkLabel(window.getSelection(), label, link), link);
         },
         bindEnter: true
       }, // 取消链接
@@ -14971,197 +14678,54 @@ exports["default"] = default_1;
 "use strict";
 
 
-var _interopRequireDefault = __webpack_require__(0);
-
-var _defineProperty = _interopRequireDefault(__webpack_require__(1));
-
-var _forEach = _interopRequireDefault(__webpack_require__(4));
-
-(0, _defineProperty["default"])(exports, "__esModule", {
-  value: true
-});
-exports.insertHtml = exports.createPartHtml = exports.makeHtmlString = exports.getTopNode = void 0;
-/**
- * 获取除了包裹在整行区域的顶级Node
- * @param node 最外层node下的某个childNode
- * @param topText 最外层node中文本内容
- */
-
-function getTopNode(node, topText) {
-  var pointerNode = node;
-  var topNode = node;
-
-  do {
-    if (pointerNode.textContent === topText) break;
-    topNode = pointerNode;
-
-    if (pointerNode.parentNode) {
-      pointerNode = pointerNode === null || pointerNode === void 0 ? void 0 : pointerNode.parentNode;
+// Compare visible text before serializing. Keep inline formatting, never
+// interpret a typed label or a selected text node as HTML.
+exports.linkLabel = function (selection, text, fallback) {
+  var box = document.createElement('span');
+  // The single-line input removes line breaks from the selected label.
+  var range = selection && selection.rangeCount && selection.getRangeAt(0);
+  var selected = range && range.toString().replace(/[\r\n]/g, '').trim();
+  if (text === null) text = selected;
+  if (!range || range.collapsed || (!selected && text) || text.indexOf(selected) !== 0) {
+    box.textContent = text || fallback;
+    return box.innerHTML;
+  }
+  var fragment = range.cloneContents();
+  var parent = range.commonAncestorContainer;
+  if (parent.nodeType === 3) parent = parent.parentNode;
+  var inline = /^(b|strong|em|i|u|s|strike|del|sub|sup|span|font|code|mark)$/;
+  while (parent && inline.test(parent.localName)) {
+    var wrapper = parent.cloneNode(false);
+    wrapper.appendChild(fragment);
+    fragment = wrapper;
+    parent = parent.parentNode;
+  }
+  box.appendChild(fragment);
+  var elements = box.querySelectorAll('*');
+  for (var i = elements.length - 1; i >= 0; i--) {
+    var el = elements[i];
+    var image = el.localName === 'img';
+    if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml' ||
+        (!inline.test(el.localName) && !image && el.localName !== 'br')) {
+      while (el.firstChild) el.parentNode.insertBefore(el.firstChild, el);
+      el.remove();
+      continue;
     }
-  } while ((pointerNode === null || pointerNode === void 0 ? void 0 : pointerNode.nodeName) !== 'P');
-
-  return topNode;
-}
-
-exports.getTopNode = getTopNode;
-/**
- * 生成html的string形式
- * @param tagName 标签名
- * @param content 需要包裹的内容
- */
-
-function makeHtmlString(node, content) {
-  var tagName = node.nodeName;
-  var attr = '';
-
-  if (node.nodeType === 3 || /^(h|H)[1-6]$/.test(tagName)) {
-    return content;
-  }
-
-  if (node.nodeType === 1) {
-    var style = node.getAttribute('style');
-    var face = node.getAttribute('face');
-    var color = node.getAttribute('color');
-    if (style) attr = attr + (" style=\"" + style + "\"");
-    if (face) attr = attr + (" face=\"" + face + "\"");
-    if (color) attr = attr + (" color=\"" + color + "\"");
-  }
-
-  tagName = tagName.toLowerCase();
-  return "<" + tagName + attr + ">" + content + "</" + tagName + ">";
-}
-
-exports.makeHtmlString = makeHtmlString;
-/**
- * 生成开始或者结束位置的html字符片段
- * @param topText 选区所在的行的文本内容
- * @param node 选区给出的node节点
- * @param startPos node文本内容选取的开始位置
- * @param endPos node文本内容选取的结束位置
- */
-
-function createPartHtml(topText, node, startPos, endPost) {
-  var _a;
-
-  var selectionContent = (_a = node.textContent) === null || _a === void 0 ? void 0 : _a.substring(startPos, endPost);
-  var pointerNode = node;
-  var content = '';
-
-  do {
-    content = makeHtmlString(pointerNode, selectionContent !== null && selectionContent !== void 0 ? selectionContent : '');
-    selectionContent = content;
-    pointerNode = pointerNode === null || pointerNode === void 0 ? void 0 : pointerNode.parentElement;
-  } while (pointerNode && pointerNode.textContent !== topText);
-
-  return content;
-}
-
-exports.createPartHtml = createPartHtml;
-/**
- * 生成需要插入的html内容的字符串形式
- * @param selection 选区对象
- * @param topNode 选区所在行的顶级node节点
- */
-
-function insertHtml(selection, topNode) {
-  var _a, _b, _c, _d, _e;
-
-  var anchorNode = selection.anchorNode,
-      focusNode = selection.focusNode,
-      anchorPos = selection.anchorOffset,
-      focusPos = selection.focusOffset;
-  var topText = (_a = topNode.textContent) !== null && _a !== void 0 ? _a : '';
-  var TagArr = getContainerTag(topNode);
-  var content = '';
-  var startContent = '';
-  var middleContent = '';
-  var endContent = '';
-  var startNode = anchorNode;
-  var endNode = focusNode; // 用来保存 anchorNode的非p最外层节点
-
-  var pointerNode = anchorNode; // 节点是同一个的处理
-
-  if (anchorNode === null || anchorNode === void 0 ? void 0 : anchorNode.isEqualNode(focusNode !== null && focusNode !== void 0 ? focusNode : null)) {
-    var innerContent = createPartHtml(topText, anchorNode, anchorPos, focusPos);
-    innerContent = addContainer(TagArr, innerContent);
-    return innerContent;
-  } // 选中开始位置节点的处理
-
-
-  if (anchorNode) startContent = createPartHtml(topText, anchorNode, anchorPos !== null && anchorPos !== void 0 ? anchorPos : 0); // 结束位置节点的处理
-
-  if (focusNode) endContent = createPartHtml(topText, focusNode, 0, focusPos); // 将指针节点位置放置到开始的节点
-
-  if (anchorNode) {
-    // 获取start的非p顶级node
-    startNode = getTopNode(anchorNode, topText);
-  }
-
-  if (focusNode) {
-    // 获取end的非p顶级node
-    endNode = getTopNode(focusNode, topText);
-  } // 处于开始和结束节点位置之间的节点的处理
-
-
-  pointerNode = (_b = startNode === null || startNode === void 0 ? void 0 : startNode.nextSibling) !== null && _b !== void 0 ? _b : anchorNode;
-
-  while (!(pointerNode === null || pointerNode === void 0 ? void 0 : pointerNode.isEqualNode(endNode !== null && endNode !== void 0 ? endNode : null))) {
-    var pointerNodeName = pointerNode === null || pointerNode === void 0 ? void 0 : pointerNode.nodeName;
-
-    if (pointerNodeName === '#text') {
-      middleContent = middleContent + (pointerNode === null || pointerNode === void 0 ? void 0 : pointerNode.textContent);
-    } else {
-      var htmlString = (_d = (_c = pointerNode === null || pointerNode === void 0 ? void 0 : pointerNode.firstChild) === null || _c === void 0 ? void 0 : _c.parentElement) === null || _d === void 0 ? void 0 : _d.innerHTML;
-      if (pointerNode) middleContent = middleContent + makeHtmlString(pointerNode, htmlString !== null && htmlString !== void 0 ? htmlString : '');
-    } // 解决文字和图片同一行时会触发无限循环, 到不了endNode === pointerNode条件
-
-
-    var nextPointNode = (_e = pointerNode === null || pointerNode === void 0 ? void 0 : pointerNode.nextSibling) !== null && _e !== void 0 ? _e : pointerNode;
-    if (nextPointNode === pointerNode) break;
-    pointerNode = nextPointNode;
-  }
-
-  content = "" + startContent + middleContent + endContent; // 增加最外层包裹标签
-
-  content = addContainer(TagArr, content);
-  return content;
-}
-
-exports.insertHtml = insertHtml;
-/**
- * 获取包裹在最外层的非p Node tagName 数组
- * @param node 选区所在行的node节点
- */
-
-function getContainerTag(node) {
-  var _a;
-
-  var topText = (_a = node.textContent) !== null && _a !== void 0 ? _a : '';
-  var tagArr = [];
-
-  while ((node === null || node === void 0 ? void 0 : node.textContent) === topText) {
-    if (node.nodeName !== 'P') {
-      tagArr.push(node);
+    for (var j = el.attributes.length - 1; j >= 0; j--) {
+      var name = el.attributes[j].name;
+      if (image && name === 'src') {
+        var src = el.getAttribute(name).replace(/[\u0000-\u0020\u007f]/g, '');
+        if (/^[^/?#]*:/.test(src) && !/^(https?:|data:image\/(?:jpeg|png|gif|webp);base64,)/i.test(src)) {
+          el.removeAttribute(name);
+        }
+      } else if (!(image ? /^(alt|title|width|height|style)$/ : /^(style|face|color)$/).test(name)) {
+        el.removeAttribute(name);
+      }
     }
-
-    node = node.childNodes[0];
   }
-
-  return tagArr;
-}
-/**
- * 为内容增加包裹标签
- * @param tagArr 最外层包裹的tag数组，索引越小tag越在外面
- * @param content tag要包裹的内容
- */
-
-
-function addContainer(tagArr, content) {
-  (0, _forEach["default"])(tagArr).call(tagArr, function (v) {
-    content = makeHtmlString(v, content);
-  });
-  return content;
-}
+  box.appendChild(document.createTextNode(text.slice(selected.length)));
+  return box.innerHTML;
+};
 
 /***/ }),
 /* 339 */
@@ -15239,7 +14803,10 @@ function createShowHideFn(editor) {
       $elem: dom_core_1["default"]("<span>" + editor.i18next.t('menus.panelMenus.link.查看链接') + "</span>"),
       onClick: function onClick(editor, $link) {
         var link = $link.attr('href');
-        window.open(link, '_target'); // 返回 true，表示执行完之后，隐藏 tooltip。否则不隐藏。
+        var target = document.createElement('a');
+        target.href = link;
+        if (link && /^(https?:|mailto:|tel:)$/.test(target.protocol)) window.open(target.href, '_blank', 'noopener');
+        else editor.config.customAlert(editor.i18next.t('menus.panelMenus.link.协议无效'), 'warning'); // 返回 true，表示执行完之后，隐藏 tooltip。否则不隐藏。
 
         return true;
       }
@@ -15257,11 +14824,12 @@ function createShowHideFn(editor) {
           // 获取选中的图片
           var $selectIMG = (_b = (_a = editor.selection.getSelectionContainerElem()) === null || _a === void 0 ? void 0 : _a.children()) === null || _b === void 0 ? void 0 : _b.elems[0].children[0]; // 插入图片
 
-          editor.cmd["do"]('insertHTML', "<img \n                                src=" + ($selectIMG === null || $selectIMG === void 0 ? void 0 : $selectIMG.getAttribute('src')) + " \n                                style=" + ($selectIMG === null || $selectIMG === void 0 ? void 0 : $selectIMG.getAttribute('style')) + ">");
+          if ($selectIMG) editor.cmd["do"]('insertHTML', $selectIMG.outerHTML);
         } else {
           // 用文字，替换链接
-          var selectionText = $link.text();
-          editor.cmd["do"]('insertHTML', '<span>' + selectionText + '</span>');
+          var label = document.createElement('span');
+          label.textContent = $link.text();
+          editor.cmd["do"]('insertHTML', label.outerHTML);
         } // 返回 true，表示执行完之后，隐藏 tooltip。否则不隐藏。
 
 
@@ -17596,6 +17164,7 @@ function pasteImgHandler(e, editor) {
 
   var uploadImg = new upload_img_1["default"](editor);
   uploadImg.uploadImg(pastedFiles);
+  paste_event_1.uploadedPastes.add(e);
 }
 /**
  * 粘贴图片

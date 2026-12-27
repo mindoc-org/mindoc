@@ -22,6 +22,7 @@ type SettingController struct {
 
 func (c *SettingController) Index() {
 	c.TplName = "setting/index.tpl"
+	c.Data["CanResetPassword"] = c.Member.AuthMethod == conf.AuthMethodLocal && c.Member.Email != "" && conf.GetMailConfig().EnableMail && resetSiteURL() != ""
 
 	if c.Ctx.Input.IsPost() {
 		email := strings.TrimSpace(c.GetString("email", ""))
@@ -39,7 +40,7 @@ func (c *SettingController) Index() {
 		member.Phone = phone
 		member.Description = description
 		member.RealName = strings.TrimSpace(c.GetString("real_name", ""))
-		if err := member.Update(); err != nil {
+		if err := member.Update("email", "phone", "description", "real_name"); err != nil {
 			c.JsonResult(602, err.Error())
 		}
 		c.SetMember(*member)
@@ -49,9 +50,13 @@ func (c *SettingController) Index() {
 
 func (c *SettingController) Password() {
 	c.TplName = "setting/password.tpl"
+	if !c.Ctx.Input.IsPost() && !c.Member.CanChangePassword() {
+		c.Redirect(conf.URLFor("SettingController.Index"), 302)
+		return
+	}
 
 	if c.Ctx.Input.IsPost() {
-		if c.Member.AuthMethod == conf.AuthMethodLDAP {
+		if !c.Member.CanChangePassword() {
 			c.JsonResult(6009, i18n.Tr(c.Lang, "message.cur_user_cannot_change_pwd"))
 		}
 		password1 := c.GetString("password1")
@@ -65,7 +70,7 @@ func (c *SettingController) Password() {
 		if password2 == "" {
 			c.JsonResult(6004, i18n.Tr(c.Lang, "message.new_pwd_empty"))
 		}
-		if count := strings.Count(password2, ""); count < 6 || count > 18 {
+		if count := len([]rune(password2)); count < 6 || count > 18 {
 			c.JsonResult(6009, i18n.Tr(c.Lang, "message.pwd_length"))
 		}
 		if password2 != password3 {
@@ -81,13 +86,11 @@ func (c *SettingController) Password() {
 		if err != nil {
 			c.JsonResult(6007, i18n.Tr(c.Lang, "message.pwd_encrypt_failed"))
 		}
-		c.Member.Password = pwd
-		if c.Member.AuthMethod == "" {
-			c.Member.AuthMethod = "local"
-		}
-		if err := c.Member.Update(); err != nil {
+		c.Member.Password, c.Member.SessionMigration = pwd, ""
+		if err := c.Member.Update("password", "session_migration"); err != nil {
 			c.JsonResult(6008, err.Error())
 		}
+		c.SetMember(*c.Member)
 		c.JsonResult(0, "ok")
 	}
 }
@@ -163,7 +166,7 @@ func (c *SettingController) Upload() {
 		avater := member.Avatar
 
 		member.Avatar = url
-		err := member.Update()
+		err := member.Update("avatar")
 		if err == nil {
 			if strings.HasPrefix(avater, "/uploads/") {
 				os.Remove(filepath.Join(conf.WorkingDirectory, avater))

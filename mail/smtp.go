@@ -100,13 +100,13 @@ func (s *SMTPConfig) Auth() smtp.Auth {
 		if s.Username == "" && s.Password == "" {
 			return nil
 		}
-		auth = unencryptedAuth{smtp.PlainAuth(s.Identity, s.Username, s.Password, s.hostname())}
+		auth = smtp.PlainAuth(s.Identity, s.Username, s.Password, s.hostname())
 	case "LOGIN":
 		auth = LoginAuth(s.Username, s.Password)
 	case "SSL":
 		fallthrough
 	default:
-		auth = unencryptedAuth{smtp.PlainAuth(s.Identity, s.Username, s.Password, s.hostname())}
+		auth = smtp.PlainAuth(s.Identity, s.Username, s.Password, s.hostname())
 	}
 	return auth
 }
@@ -277,6 +277,9 @@ func (c *SMTPClient) deliver(m Mail, message bytes.Buffer, implicitTLS bool) err
 	}
 	if ok, _ := ct.Extension("AUTH"); ok {
 		if c.smtpAuth != nil {
+			if _, encrypted := ct.TLSConnectionState(); !encrypted {
+				return errStartTLS
+			}
 			if err = ct.Auth(c.smtpAuth); err != nil {
 				return err
 			}
@@ -544,20 +547,6 @@ func (m *Mail) AddHeaders(headers string) {
 }
 
 // =======================================================
-// unencryptedAuth
-// =======================================================
-
-type unencryptedAuth struct {
-	smtp.Auth
-}
-
-func (a unencryptedAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
-	s := *server
-	s.TLS = true
-	return a.Auth.Start(&s)
-}
-
-// ======================================================
 // loginAuth
 // ======================================================
 

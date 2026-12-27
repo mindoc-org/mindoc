@@ -490,12 +490,13 @@
                 'msgPlaceholder' : '{{i18n $.Lang "message.file_type_placeholder"}}',
                 'elErrorContainer' : "#import-book-form-error-message",
                 'uploadExtraData' : function () {
-                    var book = {};
+                    var book = {wait_for_import: "1"};
                     var $then = $("#importBookDialogForm");
                     book.book_name = $then.find("input[name='book_name']").val();
                     book.identify = $then.find("input[name='identify']").val();
                     book.description = $then.find('textarea[name="description"]').val();
                     book.itemId = $then.find("select[name='itemId']").val();
+                    book.privately_owned = $then.find("input[name='privately_owned']:checked").val();
 
                     return book;
                 }
@@ -600,9 +601,9 @@
 
             var $then = $(this).parents("#importBookDialogForm");
 
-            var itemId = $then.find("input[name='itemId']").val();
+            var itemId = $then.find("select[name='itemId']").val();
             if (itemId <= 0) {
-                return showError("{{i18n $.Lang "message.project_space_empty"}}")
+                return showError("{{i18n $.Lang "message.project_space_empty"}}","#import-book-form-error-message");
             }
 
             var bookName = $.trim($then.find("input[name='book_name']").val());
@@ -630,6 +631,9 @@
             //$("#importBookDialogForm").submit();
             $("#btnImportBook").button("loading");
             $('#import-book-upload').fileinput('upload');
+        }).on("fileuploaderror","#import-book-upload",function () {
+            $("#btnImportBook").button("reset");
+            showError("{{i18n $.Lang "message.upload_failed"}}","#import-book-form-error-message");
         }).on("fileuploaded","#import-book-upload",function (event, data, previewId, index){
 
             if(data.response.errcode === 0 || data.response.errcode === '0'){

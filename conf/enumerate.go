@@ -2,7 +2,10 @@
 package conf
 
 import (
+	"crypto/rand"
+	"log"
 	"strings"
+	"sync"
 
 	"fmt"
 	"os"
@@ -83,9 +86,34 @@ var (
 	AutoLoadDelay     = 0
 )
 
-// app_key
+// Use an installation-specific signing key when the operator has not set one.
+var siteCookieKey = sync.OnceValue(func() string {
+	path := WorkingDir("runtime", "remember.key")
+	data, err := os.ReadFile(path)
+	if err == nil && len(data) >= 26 {
+		return string(data)
+	}
+	key := rand.Text()
+	if os.IsNotExist(err) {
+		if err = os.MkdirAll(filepath.Dir(path), 0700); err == nil {
+			file, createErr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if createErr == nil {
+				_, writeErr := file.WriteString(key)
+				if closeErr := file.Close(); writeErr == nil && closeErr == nil {
+					return key
+				}
+			}
+		}
+	}
+	log.Print("无法持久化登录签名密钥，重启后需重新登录。请检查 runtime/remember.key 或设置 app_key")
+	return key
+})
+
 func GetAppKey() string {
-	return web.AppConfig.DefaultString("app_key", "mindoc")
+	if key := web.AppConfig.DefaultString("app_key", os.Getenv("MINDOC_APP_KEY")); key != "" && key != "mindoc" {
+		return key
+	}
+	return siteCookieKey()
 }
 
 func GetDatabasePrefix() string {

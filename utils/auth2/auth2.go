@@ -56,8 +56,7 @@ type IAccessToken interface {
 type Client interface {
 	GetAccessToken(ctx context.Context) (IAccessToken, error)
 	SetAccessToken(token IAccessToken)
-	BuildURL(callback string, isAppBrowser bool) string
-	ValidateCallback(state string) error
+	BuildURL(callback, state string, isAppBrowser bool) string
 	GetUserInfo(ctx context.Context, code string) (UserInfo, error)
 }
 
@@ -66,19 +65,23 @@ type IResponse interface {
 }
 
 func Request(req *http.Request, v IResponse) error {
-	response, err := http.DefaultClient.Do(req)
+	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
 
-	b, err := io.ReadAll(response.Body)
+	b, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+	if len(b) > 1<<20 {
+		return fmt.Errorf("auth2 response too large")
+	}
 	if err != nil {
 		return err
 	}
 
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("status = %d, msg = %s", response.StatusCode, string(b))
+		return fmt.Errorf("auth2 status = %d", response.StatusCode)
 	}
 
 	if err := json.Unmarshal(b, v); err != nil {

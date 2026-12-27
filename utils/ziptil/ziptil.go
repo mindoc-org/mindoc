@@ -9,58 +9,63 @@ import (
 	"strings"
 )
 
-//解压zip文件
-//@param			zipFile			需要解压的zip文件
-//@param			dest			需要解压到的目录
-//@return			err				返回错误
+// 解压zip文件
+// @param			zipFile			需要解压的zip文件
+// @param			dest			需要解压到的目录
+// @return			err				返回错误
 func Unzip(zipFile, dest string) (err error) {
-	dest = strings.TrimSuffix(dest, "/") + "/" // Make sure suffix with "/".
-	// 打开一个zip格式文件
 	r, err := zip.OpenReader(zipFile)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	// 迭代压缩文件中的文件，打印出文件中的内容
+	const maxEntry = 32 << 20
+	remaining := int64(128 << 20)
+	if len(r.File) > 10000 {
+		return fmt.Errorf("项目压缩包文件数超过限制")
+	}
 	for _, f := range r.File {
-		if !f.FileInfo().IsDir() {
-			path := filepath.Join(dest, f.Name)
-
-			// logs.Debug("file name: ", f.Name, ",dest:", dest,
-			// 	",absolute path: ", filepath.Join(dest, f.Name),
-			// 	",absolute dir: ", filepath.Dir(path),
-			// 	",relative dir: ", filepath.Dir(f.Name))
-
-			if dir := filepath.Dir(path); !strings.Contains(dir, "__MACOSX") {
-				// This branch : 非目录，且不包含__MACOSX目录
-
-				/*	Resolve the Zip Slip problem.(Solution: The decompressed file must be in the DEST directory.)
-					References: https://github.com/golang/go/issues/25849
-								https://github.com/mholt/archiver/blob/e4ef56d48eb029648b0e895bb0b6a393ef0829c3/archiver.go#L110-L119 */
-				if !strings.HasPrefix(path, filepath.Clean(dest)+string(os.PathSeparator)) {
-					return fmt.Errorf("illegal file path: %s", path)
-				}
-
-				os.MkdirAll(dir, 0777)
-				if fcreate, err := os.Create(path); err == nil {
-					if rc, err := f.Open(); err == nil {
-						io.Copy(fcreate, rc)
-						rc.Close() //不要用defer来关闭，如果文件太多的话，会报too many open files 的错误
-						fcreate.Close()
-					} else {
-						fcreate.Close()
-						return err
-					}
-				} else {
-					return err
-				}
-			}
+		name := filepath.FromSlash(strings.ReplaceAll(f.Name, "\\", "/"))
+		if !filepath.IsLocal(name) {
+			return fmt.Errorf("illegal file path: %s", f.Name)
 		}
+		if f.FileInfo().IsDir() || strings.Contains(filepath.Dir(name), "__MACOSX") {
+			continue
+		}
+		if f.UncompressedSize64 > uint64(min(remaining, maxEntry)) {
+			return fmt.Errorf("项目解压大小超过限制")
+		}
+		path := filepath.Join(dest, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return err
+		}
+		in, err := f.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			in.Close()
+			return err
+		}
+		n, err := io.Copy(out, io.LimitReader(in, int64(f.UncompressedSize64)+1))
+		in.Close()
+		closeErr := out.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if n != int64(f.UncompressedSize64) {
+			return zip.ErrFormat
+		}
+		remaining -= n
 	}
 	return nil
 }
 
-//压缩文件
+// 压缩文件
 func Zip(source, target string) error {
 	zipFile, err := os.Create(target)
 	if err != nil {

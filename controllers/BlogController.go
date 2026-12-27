@@ -1,12 +1,10 @@
 package controllers
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"html/template"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -30,7 +28,7 @@ type BlogController struct {
 func (c *BlogController) Prepare() {
 	c.BaseController.Prepare()
 	if !c.EnableAnonymous && c.Member == nil {
-		c.Redirect(conf.URLFor("AccountController.Login")+"?url="+url.PathEscape(conf.BaseUrl+c.Ctx.Request.URL.RequestURI()), 302)
+		c.Redirect(LoginURL(c.Ctx.Request), 302)
 	}
 }
 
@@ -68,12 +66,12 @@ func (c *BlogController) Index() {
 			c.JsonResult(6001, i18n.Tr(c.Lang, "message.blog_pwd_incorrect"))
 		} else if blog.BlogStatus == "password" && password == blog.Password {
 			// Store the session value for the next GET request.
-			_ = c.CruSession.Set(context.TODO(), blogReadSession, blogId)
+			_ = c.SetSession(blogReadSession, blogId)
 			c.JsonResult(0, "OK")
 		} else {
 			c.JsonResult(0, "OK")
 		}
-	} else if blog.BlogStatus == "password" && c.CruSession.Get(context.TODO(), blogReadSession) == nil && // Read session doesn't exist
+	} else if blog.BlogStatus == "password" && c.GetSession(blogReadSession) == nil && // Read session doesn't exist
 		(c.Member == nil || (blog.MemberId != c.Member.MemberId && !c.Member.IsAdministrator())) { // User isn't author or administrator
 		//如果不存在已输入密码的标记
 		c.TplName = "blog/index_password.tpl"
@@ -652,7 +650,7 @@ func (c *BlogController) Download() {
 	}
 	blogReadSession := fmt.Sprintf("blog:read:%d", blogId)
 	//如果没有启动匿名访问，或者设置了访问密码
-	if !c.canReadBlog(blog) || (c.Member == nil && !c.EnableAnonymous) || (blog.BlogStatus == "password" && password != blog.Password && c.CruSession.Get(context.TODO(), blogReadSession) == nil) {
+	if !c.canReadBlog(blog) || (c.Member == nil && !c.EnableAnonymous) || (blog.BlogStatus == "password" && password != blog.Password && c.GetSession(blogReadSession) == nil) {
 		c.ShowErrorPage(403, i18n.Tr(c.Lang, "message.no_permission"))
 	}
 

@@ -78,14 +78,8 @@ func CopyFile(source string, dst string) (err error) {
 
 	defer sourceFile.Close()
 
-	_, err = os.Stat(filepath.Dir(dst))
-
-	if err != nil {
-		if os.IsNotExist(err) {
-			os.MkdirAll(filepath.Dir(dst), 0766)
-		} else {
-			return err
-		}
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return err
 	}
 
 	destFile, err := os.Create(dst)
@@ -93,18 +87,11 @@ func CopyFile(source string, dst string) (err error) {
 		return err
 	}
 
-	defer destFile.Close()
-
 	_, err = io.Copy(destFile, sourceFile)
-	if err == nil {
-		sourceInfo, err := os.Stat(source)
-		if err != nil {
-			err = os.Chmod(dst, sourceInfo.Mode())
-		}
-
+	if closeErr := destFile.Close(); err == nil {
+		err = closeErr
 	}
-
-	return
+	return err
 }
 
 // 拷贝目录

@@ -91,7 +91,7 @@ func (c *ManagerController) CreateMember() {
 	if ok, err := regexp.MatchString(conf.RegexpAccount, account); account == "" || !ok || err != nil {
 		c.JsonResult(6001, i18n.Tr(c.Lang, "message.username_invalid_format"))
 	}
-	if l := strings.Count(password1, ""); password1 == "" || l > 50 || l < 6 {
+	if l := len([]rune(password1)); password1 == "" || l > 50 || l < 6 {
 		c.JsonResult(6002, i18n.Tr(c.Lang, "message.pwd_length_tips"))
 	}
 	if password1 != password2 {
@@ -159,7 +159,7 @@ func (c *ManagerController) UpdateMemberStatus() {
 	}
 	member.Status = status
 
-	if err := member.Update(); err != nil {
+	if err := member.Update("status"); err != nil {
 		logs.Error("", err)
 		c.JsonResult(6003, i18n.Tr(c.Lang, "message.failed"))
 	}
@@ -191,7 +191,7 @@ func (c *ManagerController) ChangeMemberRole() {
 	}
 	member.Role = conf.SystemRole(role)
 
-	if err := member.Update(); err != nil {
+	if err := member.Update("role"); err != nil {
 		c.JsonResult(6003, i18n.Tr(c.Lang, "message.failed"))
 	}
 	member.Lang = c.Lang
@@ -231,21 +231,28 @@ func (c *ManagerController) EditMember() {
 		if password1 != "" && password2 != password1 {
 			c.JsonResult(6001, i18n.Tr(c.Lang, "message.wrong_confirm_pwd"))
 		}
-		if password1 != "" && member.AuthMethod != conf.AuthMethodLDAP {
+		if password1 != "" && member.AuthMethod != conf.AuthMethodLocal {
+			c.JsonResult(6009, i18n.Tr(c.Lang, "message.cur_user_cannot_change_pwd"))
+			return
+		}
+		if password1 != "" {
 			member.Password = password1
 		}
 		if err := member.Valid(password1 == ""); err != nil {
 			c.JsonResult(6002, err.Error())
 		}
+		cols := []string{"real_name", "email", "phone", "description"}
 		if password1 != "" {
+			cols = append(cols, "password", "session_migration")
 			password, err := utils.PasswordHash(password1)
 			if err != nil {
 				logs.Error(err)
 				c.JsonResult(6003, i18n.Tr(c.Lang, "message.pwd_encrypt_failed"))
 			}
 			member.Password = password
+			member.SessionMigration = ""
 		}
-		if err := member.Update(); err != nil {
+		if err := member.Update(cols...); err != nil {
 			c.JsonResult(6004, err.Error())
 		}
 		c.JsonResult(0, "ok")

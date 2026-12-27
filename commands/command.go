@@ -128,6 +128,7 @@ func siteModels() []any {
 		new(models.Attachment),
 		new(models.Logger),
 		new(models.MemberToken),
+		new(models.Auth2Flow),
 		new(models.DocumentHistory),
 		new(models.Migration),
 		new(models.Label),

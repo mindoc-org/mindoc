@@ -46,7 +46,7 @@ func TestReleaseUpgrade(t *testing.T) {
 		}
 	}
 	run("install", "")
-	for _, file := range []string{"static/js/markdown.js", "static/editor.md/editormd.min.js", "static/bootstrap/js/bootstrap.min.js", "static/cherry/drawio-demo.js", "static/mergely/editor/editor.js", "static/table-editor/dist/index.js", "views/blog/manage_edit.tpl", "lib/jieba/idf.utf8", "conf/lang/zh-cn.ini"} {
+	for _, file := range []string{"static/js/markdown.js", "static/editor.md/editormd.min.js", "static/bootstrap/js/bootstrap.min.js", "static/cherry/drawio-demo.js", "static/mergely/editor/editor.js", "static/table-editor/dist/index.js", "views/blog/manage_edit.tpl", "static/wangEditor/wangEditor.min.js", "views/account/login.tpl", "views/book/index.tpl", "views/setting/index.tpl", "lib/jieba/idf.utf8", "conf/lang/zh-cn.ini"} {
 		want, err := os.ReadFile(filepath.Join("..", "..", file))
 		check(t, err)
 		got, err := os.ReadFile(filepath.Join(dir, file))
@@ -68,7 +68,7 @@ func TestReleaseUpgrade(t *testing.T) {
 		}
 	}
 	// Simulate an existing database with dirty indexes, no snapshot and renamed admin.
-	execute("DELETE FROM md_migrations WHERE name='published-search'; ALTER TABLE md_documents DROP COLUMN published_markdown")
+	execute("DELETE FROM md_migrations WHERE name='published-search'; ALTER TABLE md_documents DROP COLUMN published_markdown; ALTER TABLE md_members DROP COLUMN session_migration; DROP TABLE md_auth2_flow")
 	execute("UPDATE md_members SET account='keeper'; UPDATE md_options SET option_value='custom' WHERE option_name='SITE_NAME'")
 	execute("UPDATE md_documents SET markdown='secretword',release='<p>visibleword</p>'; DELETE FROM md_t_content_reverse_index")
 	execute("INSERT INTO md_t_content_reverse_index(id,word,content_type,content_id,word_count) VALUES('legacy','secretword',1,1,1)")
@@ -92,7 +92,8 @@ func TestReleaseUpgrade(t *testing.T) {
 	count("md_t_content_reverse_index WHERE word='secretword'", 0)
 	count("md_t_content_reverse_index WHERE word='visibleword'", 1)
 	count("md_documents WHERE markdown='secretword' AND published_markdown IS NULL", 1)
-	count("md_members WHERE account='keeper'", 1)
+	count("md_members WHERE account='keeper' AND session_migration IS NULL", 1)
+	count("md_auth2_flow", 0)
 	count("md_members WHERE account='admin'", 0)
 	count("md_options WHERE option_name='SITE_NAME' AND option_value='custom'", 1)
 	execute("CREATE TRIGGER migration_repeat BEFORE DELETE ON md_t_content_reverse_index BEGIN SELECT RAISE(ABORT,'repeated rebuild'); END")

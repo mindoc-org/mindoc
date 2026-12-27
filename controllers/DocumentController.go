@@ -1,7 +1,7 @@
 package controllers
 
 import (
-	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -9,7 +9,6 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,7 +25,6 @@ import (
 	"github.com/mindoc-org/mindoc/conf"
 	"github.com/mindoc-org/mindoc/models"
 	"github.com/mindoc-org/mindoc/utils"
-	"github.com/mindoc-org/mindoc/utils/cryptil"
 	"github.com/mindoc-org/mindoc/utils/filetil"
 	"github.com/mindoc-org/mindoc/utils/gopool"
 	"github.com/mindoc-org/mindoc/utils/pagination"
@@ -125,8 +123,6 @@ func (c *DocumentController) CheckPassword() {
 
 	// You have not logged in and need to log in again.
 	if !c.EnableAnonymous && !c.isUserLoggedIn() {
-		logs.Info("You have not logged in and need to log in again(SessionId: %s).",
-			c.CruSession.SessionID(context.TODO()))
 		c.JsonResult(6000, i18n.Tr(c.Lang, "message.need_relogin"))
 		return
 	}
@@ -141,7 +137,7 @@ func (c *DocumentController) CheckPassword() {
 	if book.BookPassword != password {
 		c.JsonResult(5001, i18n.Tr(c.Lang, "message.wrong_password"))
 	} else {
-		c.SetSession(identify, password)
+		c.SetSession(bookReadKey(book.BookId), password)
 		c.JsonResult(0, "OK")
 	}
 }
@@ -544,13 +540,35 @@ func (c *DocumentController) Create() {
 	}
 }
 
+func saveUpload(header *multipart.FileHeader, path string) error {
+	src, err := header.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, src)
+	if closeErr := dst.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(path)
+	}
+	return err
+}
+
 // 上传附件或图片
 func (c *DocumentController) Upload() {
 	identify := c.GetString("identify")
 	docId, _ := c.GetInt("doc_id")
-	isAttach := true
 
-	if identify == "" {
+	if !filepath.IsLocal(identify) || identify == "." || strings.ContainsAny(identify, "/\\:") {
 		c.JsonResult(6001, i18n.Tr(c.Lang, "message.param_error"))
 	}
 
@@ -571,25 +589,52 @@ func (c *DocumentController) Upload() {
 		return
 	}
 
-	result2 := []map[string]interface{}{}
-	var result map[string]interface{}
-	for i, _ := range files {
-		//for each fileheader, get a handle to the actual file
-		file, err := files[i].Open()
+	bookId := 0
 
-		defer file.Close()
+	// 如果是超级管理员，则不判断权限
+	if c.Member.IsAdministrator() {
+		book, err := models.NewBook().FindByFieldFirst("identify", identify)
 
 		if err != nil {
-			c.JsonResult(6002, err.Error())
+			c.JsonResult(6006, i18n.Tr(c.Lang, "message.doc_not_exist_or_no_permit"))
 		}
 
-		// defer file.Close()
+		bookId = book.BookId
+	} else {
+		book, err := models.NewBookResult().FindByIdentify(identify, c.Member.MemberId)
 
-		type Size interface {
-			Size() int64
+		if err != nil {
+			logs.Error("DocumentController.Edit => ", err)
+			if err == orm.ErrNoRows {
+				c.JsonResult(6006, i18n.Tr(c.Lang, "message.no_permission"))
+			}
+
+			c.JsonResult(6001, err.Error())
 		}
 
-		// if conf.GetUploadFileSize() > 0 && moreFile.Size > conf.GetUploadFileSize() {
+		// 如果没有编辑权限
+		if book.RoleId != conf.BookEditor && book.RoleId != conf.BookAdmin && book.RoleId != conf.BookFounder {
+			c.JsonResult(6006, i18n.Tr(c.Lang, "message.no_permission"))
+		}
+
+		bookId = book.BookId
+	}
+
+	if docId > 0 {
+		doc, err := models.NewDocument().Find(docId)
+		if err != nil {
+			c.JsonResult(6007, i18n.Tr(c.Lang, "message.doc_not_exist"))
+		}
+
+		if doc.BookId != bookId {
+			c.JsonResult(6008, i18n.Tr(c.Lang, "message.doc_not_belong_project"))
+		}
+	}
+
+	result2 := []map[string]interface{}{}
+	var result map[string]interface{}
+	for i := range files {
+		isAttach := true
 		if conf.GetUploadFileSize() > 0 && files[i].Size > conf.GetUploadFileSize() {
 			c.JsonResult(6009, i18n.Tr(c.Lang, "message.upload_file_size_limit"))
 		}
@@ -597,7 +642,7 @@ func (c *DocumentController) Upload() {
 		// ext := filepath.Ext(moreFile.Filename)
 		ext := filepath.Ext(files[i].Filename)
 		//文件必须带有后缀名
-		if ext == "" {
+		if ext == "" || strings.ContainsAny(ext, "/\\:") {
 			c.JsonResult(6003, i18n.Tr(c.Lang, "message.upload_file_type_error"))
 		}
 		//如果文件类型设置为 * 标识不限制文件类型
@@ -605,49 +650,7 @@ func (c *DocumentController) Upload() {
 			c.JsonResult(6004, i18n.Tr(c.Lang, "message.upload_file_type_error"))
 		}
 
-		bookId := 0
-
-		// 如果是超级管理员，则不判断权限
-		if c.Member.IsAdministrator() {
-			book, err := models.NewBook().FindByFieldFirst("identify", identify)
-
-			if err != nil {
-				c.JsonResult(6006, i18n.Tr(c.Lang, "message.doc_not_exist_or_no_permit"))
-			}
-
-			bookId = book.BookId
-		} else {
-			book, err := models.NewBookResult().FindByIdentify(identify, c.Member.MemberId)
-
-			if err != nil {
-				logs.Error("DocumentController.Edit => ", err)
-				if err == orm.ErrNoRows {
-					c.JsonResult(6006, i18n.Tr(c.Lang, "message.no_permission"))
-				}
-
-				c.JsonResult(6001, err.Error())
-			}
-
-			// 如果没有编辑权限
-			if book.RoleId != conf.BookEditor && book.RoleId != conf.BookAdmin && book.RoleId != conf.BookFounder {
-				c.JsonResult(6006, i18n.Tr(c.Lang, "message.no_permission"))
-			}
-
-			bookId = book.BookId
-		}
-
-		if docId > 0 {
-			doc, err := models.NewDocument().Find(docId)
-			if err != nil {
-				c.JsonResult(6007, i18n.Tr(c.Lang, "message.doc_not_exist"))
-			}
-
-			if doc.BookId != bookId {
-				c.JsonResult(6008, i18n.Tr(c.Lang, "message.doc_not_belong_project"))
-			}
-		}
-
-		fileName := "m_" + cryptil.UniqueId() + "_r"
+		fileName := "m_" + rand.Text() + "_r"
 		filePath := filepath.Join(conf.WorkingDirectory, "uploads", identify)
 
 		//将图片和文件分开存放
@@ -666,16 +669,10 @@ func (c *DocumentController) Upload() {
 
 		filePath = strategy.GetFilePath(filePath, fileName, ext)
 
-		path := filepath.Dir(filePath)
-
-		_ = os.MkdirAll(path, os.ModePerm)
-
-		//copy the uploaded file to the destination file
-		dst, err := os.Create(filePath)
-		defer dst.Close()
-		if _, err := io.Copy(dst, file); err != nil {
+		if err := saveUpload(files[i], filePath); err != nil {
 			logs.Error("保存文件失败 -> ", err)
 			c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
+			return
 		}
 
 		attachment.BookId = bookId
@@ -686,13 +683,7 @@ func (c *DocumentController) Upload() {
 		attachment.FilePath = strings.TrimPrefix(filePath, conf.WorkingDirectory)
 		attachment.DocumentId = docId
 
-		if fileInfo, err := os.Stat(filePath); err == nil {
-			attachment.FileSize = float64(fileInfo.Size())
-		}
-
-		if docId > 0 {
-			attachment.DocumentId = docId
-		}
+		attachment.FileSize = float64(files[i].Size)
 
 		if filetil.IsImageExt(files[i].Filename) || filetil.IsVideoExt(files[i].Filename) {
 			attachment.HttpPath = "/" + strings.Replace(strings.TrimPrefix(filePath, conf.WorkingDirectory), "\\", "/", -1)
@@ -703,7 +694,7 @@ func (c *DocumentController) Upload() {
 			isAttach = false
 		}
 
-		err = attachment.Insert()
+		err := attachment.Insert()
 
 		if err != nil {
 			os.Remove(filePath)
@@ -971,7 +962,7 @@ func (c *DocumentController) Content() {
 	}
 
 	if c.Ctx.Input.IsPost() {
-		markdown := strings.TrimSpace(c.GetString("markdown", ""))
+		markdown := c.GetString("markdown", "")
 		content := c.GetString("html")
 		markdownTheme := c.GetString("markdown_theme", "theme__light")
 		version, _ := c.GetInt64("version", 0)
@@ -1476,6 +1467,10 @@ func (c *DocumentController) Compare() {
 	}
 }
 
+func bookReadKey(id int) string {
+	return "book:read:" + strconv.Itoa(id)
+}
+
 // 判断用户是否可以阅读文档
 func (c *DocumentController) isReadable(identify, token string) *models.BookResult {
 	book, err := models.NewBook().FindByFieldFirst("identify", identify)
@@ -1521,15 +1516,15 @@ func (c *DocumentController) isReadable(identify, token string) *models.BookResu
 		}
 
 		// Use session in preference.
-		if tokenOrPassword, ok := c.GetSession(identify).(string); ok {
-			if strings.EqualFold(book.PrivateToken, tokenOrPassword) || strings.EqualFold(book.BookPassword, tokenOrPassword) {
+		if tokenOrPassword, ok := c.GetSession(bookReadKey(book.BookId)).(string); ok && tokenOrPassword != "" {
+			if book.PrivateToken == tokenOrPassword || book.BookPassword == tokenOrPassword {
 				return bookResult
 			}
 		}
 
 		// Next: Session not exist or not correct.
 		if book.PrivateToken != "" && book.PrivateToken == token {
-			c.SetSession(identify, token)
+			c.SetSession(bookReadKey(book.BookId), token)
 			return bookResult
 		} else if book.BookPassword != "" {
 			// Send a page for inputting password.
@@ -1543,7 +1538,7 @@ func (c *DocumentController) isReadable(identify, token string) *models.BookResu
 			c.CustomAbort(200, body)
 		} else {
 			// No permission to access this book.
-			logs.Info("尝试访问文档但权限不足 ->", identify, token)
+			logs.Info("尝试访问文档但权限不足 ->", identify)
 			c.ShowErrorPage(403, i18n.Tr(c.Lang, "message.no_permission"))
 		}
 	}
@@ -1552,12 +1547,9 @@ func (c *DocumentController) isReadable(identify, token string) *models.BookResu
 }
 
 func promptUserToLogIn(c *DocumentController) {
-	logs.Info("Access " + c.Ctx.Request.URL.RequestURI() + " not permitted.")
-	logs.Info("  Access will be redirected to login page(SessionId: " + c.CruSession.SessionID(context.TODO()) + ").")
-
 	if c.IsAjax() {
 		c.JsonResult(6000, i18n.Tr(c.Lang, "message.need_relogin"))
 	} else {
-		c.Redirect(conf.URLFor("AccountController.Login")+"?url="+url.PathEscape(conf.BaseUrl+c.Ctx.Request.URL.RequestURI()), 302)
+		c.Redirect(LoginURL(c.Ctx.Request), 302)
 	}
 }

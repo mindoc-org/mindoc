@@ -5,6 +5,8 @@ httpaddr="${MINDOC_ADDR}"
 httpport = "${MINDOC_PORT||8181}"
 runmode = "${MINDOC_RUN_MODE||dev}"
 sessionon = true
+# 多实例请配置相同的高强度随机密钥，单实例默认在 runtime/remember.key 自动生成
+app_key="${MINDOC_APP_KEY}"
 sessionname = mindoc_id
 copyrequestbody = true
 enablexsrf = "${MINDOC_ENABLE_XSRF||false}"
@@ -108,7 +110,7 @@ smtp_ca_file="${MINDOC_SMTP_CA_FILE}"
 form_user_name="${MINDOC_FORM_USERNAME||admin@iminho.me}"
 #邮件有效期30分钟
 mail_expired="${MINDOC_EXPIRED||30}"
-#加密类型NONE 无认证、SSL 加密、LOGIN 普通用户登录
+# NONE 支持匿名中继，认证需要 STARTTLS。SSL 使用隐式 TLS，LOGIN 要求 STARTTLS
 secure="${MINDOC_MAIL_SECURE||LOGIN}"
 
 ###############配置导出项目###################
@@ -154,8 +156,9 @@ ldap_filter="${MINDOC_LDAP_FILTER||objectClass=posixAccount}"
 
 ############# HTTP自定义接口登录 ################
 http_login_url=
-#md5计算的秘钥
-http_login_secret=hzsp*THJUqwbCU%s
+#新接口使用 HTTPS，旧接口可显式设置 legacy
+http_login_sign=hmac-sha256
+http_login_secret=
 ##################################
 
 ###############配置CDN加速##################

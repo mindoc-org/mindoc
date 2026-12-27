@@ -48,6 +48,7 @@ for (const [script, legacy, filter] of [
       <script src="js/blog.js"></script>
     `, { waitUntil: 'domcontentloaded' })
     await page.waitForFunction(() => window.editor?.cm)
+    assert.equal(await page.evaluate(() => editor.cm.getOption('maxHighlightLength')), 4096)
     const preview = page.locator('.editormd-preview-container')
     if (filter !== 'normal') {
       await preview.locator('pre').waitFor({ timeout: 5000 })

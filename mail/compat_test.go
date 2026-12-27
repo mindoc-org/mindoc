@@ -82,6 +82,7 @@ func TestSMTPCompatibility(t *testing.T) {
 		{"SSL", "PLAIN", false, false, "reject"},
 		{"LOGIN", "", false, true, "quit"},
 		{"NONE", "", false, true, "quit"},
+		{"NONE", "PLAIN", false, true, "quit"},
 	} {
 		t.Run(fmt.Sprintf("%s/%s/requireTLS=%t", tc.mode, tc.auth, tc.noTLS)+"/"+tc.finish, func(t *testing.T) {
 			ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -90,7 +91,7 @@ func TestSMTPCompatibility(t *testing.T) {
 			}
 			defer ln.Close()
 			cfg := &SMTPConfig{Host: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port, Secure: tc.mode, Username: "smtp@example.org", Password: "test-only"}
-			if tc.startTLS || tc.mode == "SSL" || (tc.noTLS && tc.mode == "NONE") {
+			if tc.startTLS || tc.mode == "SSL" || (tc.noTLS && tc.mode == "NONE" && tc.auth == "") {
 				cfg.CAFile = ca
 			}
 			client := NewSMTPClient(cfg)

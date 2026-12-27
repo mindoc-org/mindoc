@@ -1,7 +1,6 @@
 package controllers
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,8 +14,6 @@ import (
 
 	"github.com/beego/i18n"
 	"github.com/mindoc-org/mindoc/utils/sqltil"
-
-	"net/http"
 
 	"github.com/beego/beego/v2/client/orm"
 	"github.com/beego/beego/v2/core/logs"
@@ -596,16 +593,20 @@ func (c *BookController) Import() {
 		c.JsonResult(6001, i18n.Tr(c.Lang, "message.no_permission"))
 	}
 	file, moreFile, err := c.GetFile("import-file")
-	if err == http.ErrMissingFile {
+	if err != nil {
 		c.JsonResult(6003, "没有发现需要上传的文件")
+		return
 	}
-
 	defer file.Close()
 
 	bookName := strings.TrimSpace(c.GetString("book_name"))
 	identify := strings.TrimSpace(c.GetString("identify"))
 	description := strings.TrimSpace(c.GetString("description", ""))
-	privatelyOwned, _ := strconv.Atoi(c.GetString("privately_owned"))
+	// Older customized import forms may omit visibility. Require explicit public consent.
+	privatelyOwned := 1
+	if c.GetString("privately_owned") == "0" {
+		privatelyOwned = 0
+	}
 	itemId, _ := c.GetInt("itemId")
 
 	if bookName == "" {
@@ -637,14 +638,7 @@ func (c *BookController) Import() {
 		c.JsonResult(6006, i18n.Tr(c.Lang, "message.project_id_existed"))
 	}
 
-	var tempDir string
-
-	if strings.EqualFold(ext, ".docx") {
-		tempDir, err = os.MkdirTemp("", "mindoc-word-")
-	} else {
-		tempDir = filepath.Join(os.TempDir(), c.CruSession.SessionID(context.TODO()))
-		err = os.MkdirAll(tempDir, 0766)
-	}
+	tempDir, err := os.MkdirTemp("", "mindoc-import-")
 	if err != nil {
 		c.JsonResult(6004, i18n.Tr(c.Lang, "message.upload_failed"))
 		return
@@ -654,10 +648,9 @@ func (c *BookController) Import() {
 
 	err = c.SaveToFile("import-file", tempPath)
 	if err != nil {
-		if strings.EqualFold(ext, ".docx") {
-			os.RemoveAll(tempDir)
-		}
+		os.RemoveAll(tempDir)
 		c.JsonResult(6004, i18n.Tr(c.Lang, "message.upload_failed"))
+		return
 	}
 
 	book := models.NewBook()
@@ -678,16 +671,30 @@ func (c *BookController) Import() {
 	book.Editor = "markdown"
 	book.Theme = "default"
 
-	if strings.EqualFold(ext, ".zip") {
-		go book.ImportBook(tempPath, c.Lang)
-	} else if strings.EqualFold(ext, ".docx") {
-		go func(lang string) {
-			defer os.RemoveAll(tempDir)
-			if err := book.ImportWordBook(tempPath, lang); err != nil {
-				logs.Error("导入 Word 项目失败 [%s]: %v", identify, err)
-			}
-		}(c.Lang)
+	importFile := book.ImportBook
+	if strings.EqualFold(ext, ".docx") {
+		importFile = book.ImportWordBook
 	}
+	lang := c.Lang
+	run := func() error {
+		defer os.RemoveAll(tempDir)
+		err := importFile(tempPath, lang)
+		if err != nil {
+			logs.Error("导入项目失败 [%s]: %v", identify, err)
+		}
+		return err
+	}
+	// The built-in dialog waits for the transaction. Older API callers
+	// still get the asynchronous acknowledgement.
+	if c.GetString("wait_for_import") == "1" {
+		if err := run(); err != nil {
+			c.JsonResult(6008, i18n.Tr(lang, "message.import_failed"))
+			return
+		}
+		c.JsonResult(0, i18n.Tr(lang, "message.import_success"))
+		return
+	}
+	go run()
 
 	logs.Info("用户[", c.Member.Account, "]提交项目导入 ->", identify)
 

@@ -12,6 +12,7 @@ import (
 func TestSMTPUpgradeConfig(t *testing.T) {
 	original := web.AppConfig
 	t.Cleanup(func() { web.AppConfig = original })
+	t.Setenv("MINDOC_EXPIRED", "30")
 	t.Setenv("MINDOC_SMTP_HOST", "smtp.example.org")
 	t.Setenv("MINDOC_SMTP_PORT", "465")
 	t.Setenv("MINDOC_SMTP_USER_NAME", "user@example.org")
@@ -53,7 +54,7 @@ secure="SSL"
 				t.Fatal(err)
 			}
 			cfg := GetMailConfig()
-			if !cfg.EnableMail || cfg.SmtpHost != "smtp.example.org" || cfg.SmtpPort != 465 || cfg.SmtpUserName != "user@example.org" ||
+			if cfg.MailExpired != 30 || !cfg.EnableMail || cfg.SmtpHost != "smtp.example.org" || cfg.SmtpPort != 465 || cfg.SmtpUserName != "user@example.org" ||
 				cfg.SmtpPassword != "test-only" || cfg.FormUserName != "文档" || cfg.Secure != "SSL" || cfg.SmtpCAFile != tc.want {
 				t.Fatalf("incorrect SMTP config: host=%q port=%d mode=%s ca=%q", cfg.SmtpHost, cfg.SmtpPort, cfg.Secure, cfg.SmtpCAFile)
 			}

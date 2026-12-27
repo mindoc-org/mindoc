@@ -14,8 +14,6 @@ import (
 
 const (
 	AppName = "dingtalk"
-
-	callbackState = "mindoc"
 )
 
 type BasicResponse struct {
@@ -130,22 +128,15 @@ func (d *DingtalkClient) SetAccessToken(token auth2.IAccessToken) {
 	d.token = token
 }
 
-func (d *DingtalkClient) BuildURL(callback string, _ bool) string {
+func (d *DingtalkClient) BuildURL(callback, state string, _ bool) string {
 	v := url.Values{}
 	v.Set("redirect_uri", callback)
 	v.Set("response_type", "code")
 	v.Set("client_id", d.AppKey)
 	v.Set("scope", "openid")
-	v.Set("state", callbackState)
+	v.Set("state", state)
 	v.Set("prompt", "consent")
 	return "https://login.dingtalk.com/oauth2/auth?" + v.Encode()
-}
-
-func (d *DingtalkClient) ValidateCallback(state string) error {
-	if state != callbackState {
-		return errors.New("auth2.state.wrong")
-	}
-	return nil
 }
 
 func (d *DingtalkClient) getUserAccessToken(ctx context.Context, code string) (UserAccessToken, error) {

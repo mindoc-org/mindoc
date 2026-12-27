@@ -2,14 +2,9 @@ package models
 
 import (
 	"context"
-	"crypto/md5"
-	"errors"
 	"fmt"
-	"io"
-	"io/ioutil"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,14 +17,14 @@ import (
 	"github.com/beego/i18n"
 	"github.com/mindoc-org/mindoc/conf"
 	"github.com/mindoc-org/mindoc/utils"
-	"github.com/mindoc-org/mindoc/utils/cryptil"
-	"github.com/mindoc-org/mindoc/utils/filetil"
-	"github.com/mindoc-org/mindoc/utils/requests"
-	"github.com/mindoc-org/mindoc/utils/ziptil"
-	"github.com/russross/blackfriday/v2"
 )
 
-var releaseQueue = make(chan int, 500)
+type bookRelease struct {
+	id   int
+	lang string
+}
+
+var releaseQueue = make(chan bookRelease, 500)
 var once = sync.Once{}
 
 // Book struct .
@@ -659,7 +654,7 @@ WHERE (relationship_id > 0 OR book.privately_owned = 0 or team.team_member_id > 
 
 // ReleaseContent 批量发布文档
 func (book *Book) ReleaseContent(bookId int, lang string) {
-	releaseQueue <- bookId
+	releaseQueue <- bookRelease{bookId, lang}
 	once.Do(func() {
 		go func() {
 			defer func() {
@@ -667,11 +662,12 @@ func (book *Book) ReleaseContent(bookId int, lang string) {
 					logs.Error("协程崩溃 ->", err)
 				}
 			}()
-			for bookId := range releaseQueue {
+			for job := range releaseQueue {
+				bookId, lang := job.id, job.lang
 				o := orm.NewOrm()
 
 				var docs []*Document
-				_, err := o.QueryTable(NewDocument().TableNameWithPrefix()).Filter("book_id", bookId).All(&docs)
+				_, err := o.QueryTable(NewDocument().TableNameWithPrefix()).Filter("book_id", bookId).Limit(-1).All(&docs)
 
 				if err != nil {
 					logs.Error("发布失败 =>", bookId, err)
@@ -703,374 +699,6 @@ func (book *Book) ResetDocumentNumber(bookId int) {
 	} else {
 		logs.Error("获取文档数量失败 =>", bookId, err)
 	}
-}
-
-// 导入zip项目
-func (book *Book) ImportBook(zipPath string, lang string) error {
-	if !filetil.FileExists(zipPath) {
-		return errors.New("文件不存在 => " + zipPath)
-	}
-
-	w := md5.New()
-	io.WriteString(w, zipPath) //将str写入到w中
-	io.WriteString(w, time.Now().String())
-	io.WriteString(w, book.BookName)
-	md5str := fmt.Sprintf("%x", w.Sum(nil)) //w.Sum(nil)将w的hash转成[]byte格式
-
-	tempPath := filepath.Join(os.TempDir(), md5str)
-
-	if err := os.MkdirAll(tempPath, 0766); err != nil {
-		logs.Error("创建导入目录出错 => ", err)
-	}
-	//如果加压缩失败
-	if err := ziptil.Unzip(zipPath, tempPath); err != nil {
-		logs.Error("CAll ziptil.Unzip error, zipPath: %s, tempPath: %s, err: %v",
-			zipPath, tempPath, err)
-		return err
-	}
-	//当导入结束后，删除临时文件
-	//defer os.RemoveAll(tempPath)
-
-	for {
-		//如果当前目录下只有一个目录，则重置根目录
-		if entries, err := ioutil.ReadDir(tempPath); err == nil && len(entries) == 1 {
-			dir := entries[0]
-			if dir.IsDir() && dir.Name() != "." && dir.Name() != ".." {
-				tempPath = filepath.Join(tempPath, dir.Name())
-				break
-			}
-
-		} else {
-			break
-		}
-	}
-
-	tempPath = strings.Replace(tempPath, "\\", "/", -1)
-
-	docMap := make(map[string]int, 0)
-
-	o := orm.NewOrm()
-
-	o.Insert(book)
-	relationship := NewRelationship()
-	relationship.BookId = book.BookId
-	relationship.RoleId = 0
-	relationship.MemberId = book.MemberId
-	relationship.Insert()
-
-	err := filepath.Walk(tempPath, func(path string, info os.FileInfo, err error) error {
-		path = strings.Replace(path, "\\", "/", -1)
-		if path == tempPath {
-			return nil
-		}
-		if !info.IsDir() {
-			ext := filepath.Ext(info.Name())
-			//如果是Markdown文件
-			if strings.EqualFold(ext, ".md") || strings.EqualFold(ext, ".markdown") {
-				logs.Info("正在处理 =>", path, info.Name())
-				doc := NewDocument()
-				doc.BookId = book.BookId
-				doc.MemberId = book.MemberId
-				docIdentify := strings.Replace(strings.TrimPrefix(path, tempPath+"/"), "/", "-", -1)
-
-				if ok, err := regexp.MatchString(`[a-z]+[a-zA-Z0-9_.\-]*$`, docIdentify); !ok || err != nil {
-					docIdentify = "import-" + docIdentify
-				}
-
-				doc.Identify = docIdentify
-				//匹配图片，如果图片语法是在代码块中，这里同样会处理
-				re := regexp.MustCompile(`!\[(.*?)\]\((.*?)\)`)
-				markdown, err := filetil.ReadFileAndIgnoreUTF8BOM(path)
-				if err != nil {
-					return err
-				}
-
-				//处理图片
-				doc.Markdown = re.ReplaceAllStringFunc(string(markdown), func(image string) string {
-
-					images := re.FindAllSubmatch([]byte(image), -1)
-					if len(images) <= 0 || len(images[0]) < 3 {
-						return image
-					}
-					originalImageUrl := string(images[0][2])
-					imageUrl := strings.Replace(string(originalImageUrl), "\\", "/", -1)
-
-					//如果是本地路径，则需要将图片复制到项目目录
-					if !strings.HasPrefix(imageUrl, "http://") &&
-						!strings.HasPrefix(imageUrl, "https://") &&
-						!strings.HasPrefix(imageUrl, "ftp://") {
-						//如果路径中存在参数
-						if l := strings.Index(imageUrl, "?"); l > 0 {
-							imageUrl = imageUrl[:l]
-						}
-
-						if strings.HasPrefix(imageUrl, "/") {
-							imageUrl = filepath.Join(tempPath, imageUrl)
-						} else if strings.HasPrefix(imageUrl, "./") {
-							imageUrl = filepath.Join(filepath.Dir(path), strings.TrimPrefix(imageUrl, "./"))
-						} else if strings.HasPrefix(imageUrl, "../") {
-							imageUrl = filepath.Join(filepath.Dir(path), imageUrl)
-						} else {
-							imageUrl = filepath.Join(filepath.Dir(path), imageUrl)
-						}
-						imageUrl = strings.Replace(imageUrl, "\\", "/", -1)
-						dstFile := filepath.Join(conf.WorkingDirectory, "uploads", time.Now().Format("200601"), strings.TrimPrefix(imageUrl, tempPath))
-
-						if filetil.FileExists(imageUrl) {
-							filetil.CopyFile(imageUrl, dstFile)
-
-							imageUrl = strings.TrimPrefix(strings.Replace(dstFile, "\\", "/", -1), strings.Replace(conf.WorkingDirectory, "\\", "/", -1))
-
-							if !strings.HasPrefix(imageUrl, "/") && !strings.HasPrefix(imageUrl, "\\") {
-								imageUrl = "/" + imageUrl
-							}
-						}
-
-					} else {
-						imageExt := cryptil.Md5Crypt(imageUrl) + filepath.Ext(imageUrl)
-
-						dstFile := filepath.Join(conf.WorkingDirectory, "uploads", time.Now().Format("200601"), imageExt)
-
-						if err := requests.DownloadAndSaveFile(imageUrl, dstFile); err == nil {
-							imageUrl = strings.TrimPrefix(strings.Replace(dstFile, "\\", "/", -1), strings.Replace(conf.WorkingDirectory, "\\", "/", -1))
-							if !strings.HasPrefix(imageUrl, "/") && !strings.HasPrefix(imageUrl, "\\") {
-								imageUrl = "/" + imageUrl
-							}
-						}
-					}
-
-					imageUrl = strings.Replace(strings.TrimSuffix(image, originalImageUrl+")")+conf.URLForWithCdnImage(imageUrl)+")", "\\", "/", -1)
-					return imageUrl
-				})
-
-				linkRegexp := regexp.MustCompile(`\[(.*?)\]\((.*?)\)`)
-
-				//处理链接
-				doc.Markdown = linkRegexp.ReplaceAllStringFunc(doc.Markdown, func(link string) string {
-					links := linkRegexp.FindAllStringSubmatch(link, -1)
-					originalLink := links[0][2]
-					var linkPath string
-					var err error
-					if strings.HasPrefix(originalLink, "<") {
-						originalLink = strings.TrimPrefix(originalLink, "<")
-					}
-					if strings.HasSuffix(originalLink, ">") {
-						originalLink = strings.TrimSuffix(originalLink, ">")
-					}
-					//如果是从根目录开始，
-					if strings.HasPrefix(originalLink, "/") {
-						linkPath, err = filepath.Abs(filepath.Join(tempPath, originalLink))
-					} else if strings.HasPrefix(originalLink, "./") {
-						linkPath, err = filepath.Abs(filepath.Join(filepath.Dir(path), originalLink[1:]))
-					} else {
-						linkPath, err = filepath.Abs(filepath.Join(filepath.Dir(path), originalLink))
-					}
-
-					if err == nil {
-						//如果本地存在该链接
-						if filetil.FileExists(linkPath) {
-							ext := filepath.Ext(linkPath)
-							//logs.Info("当前后缀 -> ",ext)
-							//如果链接是Markdown文件，则生成文档标识,否则，将目标文件复制到项目目录
-							if strings.EqualFold(ext, ".md") || strings.EqualFold(ext, ".markdown") {
-								docIdentify := strings.Replace(strings.TrimPrefix(strings.Replace(linkPath, "\\", "/", -1), tempPath+"/"), "/", "-", -1)
-								//logs.Info(originalLink, "|", linkPath, "|", docIdentify)
-								if ok, err := regexp.MatchString(`[a-z]+[a-zA-Z0-9_.\-]*$`, docIdentify); !ok || err != nil {
-									docIdentify = "import-" + docIdentify
-								}
-								docIdentify = strings.TrimSuffix(docIdentify, "-README.md")
-
-								link = strings.TrimSuffix(link, originalLink+")") + conf.URLFor("DocumentController.Read", ":key", book.Identify, ":id", docIdentify) + ")"
-
-							} else {
-								dstPath := filepath.Join(conf.WorkingDirectory, "uploads", time.Now().Format("200601"), originalLink)
-
-								filetil.CopyFile(linkPath, dstPath)
-
-								tempLink := conf.BaseUrl + strings.TrimPrefix(strings.Replace(dstPath, "\\", "/", -1), strings.Replace(conf.WorkingDirectory, "\\", "/", -1))
-
-								link = strings.TrimSuffix(link, originalLink+")") + tempLink + ")"
-
-							}
-						} else {
-							logs.Info("文件不存在 ->", linkPath)
-						}
-					}
-
-					return link
-				})
-
-				//codeRe := regexp.MustCompile("```\\w+")
-
-				//doc.Markdown = codeRe.ReplaceAllStringFunc(doc.Markdown, func(s string) string {
-				//	//logs.Info(s)
-				//	return strings.Replace(s,"```","``` ",-1)
-				//})
-
-				doc.Content = string(blackfriday.Run([]byte(doc.Markdown)))
-
-				doc.Version = time.Now().Unix()
-
-				//解析文档名称，默认使用第一个h标签为标题
-				docName := strings.TrimSuffix(info.Name(), ext)
-
-				for _, line := range strings.Split(doc.Markdown, "\n") {
-					if strings.HasPrefix(line, "#") {
-						docName = strings.TrimLeft(line, "#")
-						break
-					}
-				}
-
-				doc.DocumentName = strings.TrimSpace(docName)
-
-				parentId := 0
-
-				parentIdentify := strings.Replace(strings.Trim(strings.TrimSuffix(strings.TrimPrefix(path, tempPath), info.Name()), "/"), "/", "-", -1)
-
-				if parentIdentify != "" {
-
-					if ok, err := regexp.MatchString(`[a-z]+[a-zA-Z0-9_.\-]*$`, parentIdentify); !ok || err != nil {
-						parentIdentify = "import-" + parentIdentify
-					}
-					if id, ok := docMap[parentIdentify]; ok {
-						parentId = id
-					}
-				}
-				if strings.EqualFold(info.Name(), "README.md") {
-					logs.Info(path, "|", info.Name(), "|", parentIdentify, "|", parentId)
-				}
-				isInsert := false
-				//如果当前文件是README.md，则将内容更新到父级
-				if strings.EqualFold(info.Name(), "README.md") && parentId != 0 {
-
-					doc.DocumentId = parentId
-					//logs.Info(path,"|",parentId)
-				} else {
-					//logs.Info(path,"|",parentIdentify)
-					doc.ParentId = parentId
-					isInsert = true
-				}
-				if err := doc.InsertOrUpdate("document_name", "markdown", "content"); err != nil {
-					logs.Error(doc.DocumentId, err)
-				}
-				if isInsert {
-					docMap[docIdentify] = doc.DocumentId
-				}
-			}
-		} else {
-			//如果当前目录下存在Markdown文件，则需要创建此节点
-			if filetil.HasFileOfExt(path, []string{".md", ".markdown"}) {
-				logs.Info("正在处理 =>", path, info.Name())
-				identify := strings.Replace(strings.Trim(strings.TrimPrefix(path, tempPath), "/"), "/", "-", -1)
-				if ok, err := regexp.MatchString(`[a-z]+[a-zA-Z0-9_.\-]*$`, identify); !ok || err != nil {
-					identify = "import-" + identify
-				}
-
-				parentDoc := NewDocument()
-
-				parentDoc.MemberId = book.MemberId
-				parentDoc.BookId = book.BookId
-				parentDoc.Identify = identify
-				parentDoc.Version = time.Now().Unix()
-				parentDoc.DocumentName = "空白文档"
-
-				parentId := 0
-
-				parentIdentify := strings.TrimSuffix(identify, "-"+info.Name())
-
-				if id, ok := docMap[parentIdentify]; ok {
-					parentId = id
-				}
-
-				parentDoc.ParentId = parentId
-
-				if err := parentDoc.InsertOrUpdate(); err != nil {
-					logs.Error(err)
-				}
-
-				docMap[identify] = parentDoc.DocumentId
-				//logs.Info(path,"|",parentDoc.DocumentId,"|",identify,"|",info.Name(),"|",parentIdentify)
-			}
-		}
-
-		return nil
-	})
-
-	if err != nil {
-		logs.Error("导入项目异常 => ", err)
-		book.Description = "【项目导入存在错误：" + err.Error() + "】"
-	}
-	logs.Info("项目导入完毕 => ", book.BookName)
-	book.ReleaseContent(book.BookId, lang)
-	return err
-}
-
-// 导入docx项目
-func (book *Book) ImportWordBook(docxPath string, lang string) (err error) {
-	if !filetil.FileExists(docxPath) {
-		return errors.New("文件不存在")
-	}
-	docxPath = strings.Replace(docxPath, "\\", "/", -1)
-
-	markdown, discard, err := utils.PrepareDocx(docxPath, false)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			discard()
-		}
-	}()
-	o := orm.NewOrm()
-	if _, err := o.Insert(book); err != nil {
-		return err
-	}
-	relationship := NewRelationship()
-	relationship.BookId = book.BookId
-	relationship.RoleId = 0
-	relationship.MemberId = book.MemberId
-	err = relationship.Insert()
-	if err != nil {
-		logs.Error("插入项目与用户关联 -> ", err)
-		return err
-	}
-
-	doc := NewDocument()
-	doc.BookId = book.BookId
-	doc.MemberId = book.MemberId
-	docIdentify := strings.Replace(strings.TrimPrefix(docxPath, os.TempDir()+"/"), "/", "-", -1)
-
-	if ok, err := regexp.MatchString(`[a-z]+[a-zA-Z0-9_.\-]*$`, docIdentify); !ok || err != nil {
-		docIdentify = "import-" + docIdentify
-	}
-
-	doc.Identify = docIdentify
-
-	doc.Markdown = markdown
-	doc.Content = string(blackfriday.Run([]byte(doc.Markdown)))
-
-	// fmt.Println("===doc.Content===")
-	// fmt.Println(doc.Content)
-	// fmt.Println("==================")
-
-	doc.Version = time.Now().Unix()
-
-	var docName string
-	for _, line := range strings.Split(doc.Markdown, "\n") {
-		if strings.HasPrefix(line, "#") {
-			docName = strings.TrimLeft(line, "#")
-			break
-		}
-	}
-
-	doc.DocumentName = strings.TrimSpace(docName)
-
-	if err = doc.InsertOrUpdate("document_name", "book_id", "markdown", "content"); err != nil {
-		return err
-	}
-	logs.Info("项目导入完毕 => ", book.BookName)
-	book.ReleaseContent(book.BookId, lang)
-	return err
 }
 
 func (book *Book) FindForRoleId(bookId, memberId int) (conf.BookRole, error) {

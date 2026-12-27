@@ -253,7 +253,13 @@ test('Cherry and draw.io validate messages, import and export real diagrams', as
   }
   const xml = '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>' +
     '<mxCell id="2" value="图形" vertex="1" parent="1"><mxGeometry x="20" y="20" width="80" height="40" as="geometry"/></mxCell></root></mxGraphModel>'
-  await send(xml, 'setData:success')
+  await send(xml.replace('value="图形"', 'style="html=1" value="&lt;b&gt;图形&lt;/b&gt;"'), 'setData:success')
+  const graphFrame = page.frames().find(f => f.url().includes('drawio_demo.html?v=2'))
+  assert.deepEqual(await graphFrame.evaluate(() => {
+    const graph = editorUIInstance.editor.graph
+    const svg = graph.getSvg(null, 1, 0, false, false, true, true)
+    return [svg.textContent.includes('图形'), svg.querySelectorAll('script,iframe,object').length]
+  }), [true, 0])
   for (const invalid of ['<invalid/>', '<!DOCTYPE diagram>' + xml, '<mxGraphModel><root/></mxGraphModel>', '<mxGraphModel><root><mxCell/><mxCell/>' + '<a>'.repeat(130) + '</a>'.repeat(130) + '</root></mxGraphModel>']) {
     await send(invalid, 'setData:error')
   }
@@ -282,4 +288,165 @@ test('Cherry and draw.io validate messages, import and export real diagrams', as
   await page.locator('.cherry-dialog--sure').click()
   await page.waitForFunction(() => cherry.getMarkdown().includes('data-type=drawio'))
   assert.match(await page.evaluate(() => cherry.getMarkdown()), /data:image\/png;base64,/)
+})
+
+test('HTML import preserves link and picture boundaries, including quoted titles', async t => {
+  const page = await openPage(t, '<script src="/static/turndown/turndown.js"></script><script src="/static/js/html-to-markdown.js"></script>')
+  const md = await page.evaluate(() => new HtmlToMarkdownConverter().convertToMarkdown(
+    '<a href="docs/中文 (a)\\b" title="a\\&quot;b">文档</a> <img src="a (b).png" alt="a]b">'))
+  assert.equal(md, '[文档](docs/中文%20\\(a\\)%5Cb "a\\\\\\"b") ![a\\]b](a%20\\(b\\).png)')
+})
+
+test('tooltips stay plain text, large code blocks keep the complete source', async t => {
+  const page = await openPage(t, '<script src="/static/jquery/1.12.4/jquery.min.js"></script>' +
+    '<script src="/static/bootstrap/js/bootstrap.min.js"></script><button data-toggle="tooltip" data-html="true" title="&lt;b&gt;正文&lt;/b&gt;">tip</button>' +
+    '<script src="/static/js/main.js"></script><script src="/static/editor.md/lib/highlight/highlight.js"></script>')
+  assert.deepEqual(await page.evaluate(() => {
+    $('button').tooltip('show')
+    const block = document.createElement('pre')
+    block.className = 'language-javascript'
+    block.textContent = 'var x = 1;'
+    hljs.highlightBlock(block)
+    const highlighted = !!block.querySelector('span')
+    const source = 'var y = 2;'.repeat(12000)
+    block.textContent = source
+    hljs.highlightBlock(block)
+    return [$('.tooltip-inner').text(), highlighted, block.childElementCount, block.textContent === source]
+  }), ['<b>正文</b>', true, 0, true])
+})
+
+for (const file of ['wangEditor.js', 'wangEditor.min.js']) {
+  test(file + ' pastes formatted text using the browser parser', async t => {
+    const page = await openPage(t, '<div id="editor"></div><script src="/static/wangEditor/' + file + '"></script>')
+    await page.evaluate(() => {
+      const editor = window.editor = new wangEditor('#editor')
+      editor.config.menus = ['bold','link']
+      editor.config.printLog = false
+      editor.create()
+    })
+    await page.locator('.w-e-text').click()
+    assert.deepEqual(await page.evaluate(() => {
+      const data = new DataTransfer()
+      data.setData('text/html', '<p><strong>中文</strong><a href="https://example.org/" title="title">A &amp; B</a></p><p>' + '普通段落'.repeat(3000) + '</p>')
+      data.setData('text/plain', '中文')
+      const root = document.querySelector('.w-e-text')
+      root.dispatchEvent(new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true}))
+      return [root.querySelector('strong')?.textContent, root.querySelector('a')?.textContent,
+        root.querySelector('a')?.getAttribute('title'), editor.txt.text().includes('普通段落'.repeat(3000))]
+    }), ['中文', 'A & B', null, true])
+  })
+}
+
+for (const file of ['wangEditor.js', 'wangEditor.min.js']) {
+  test(file + ' pastes a clipboard image once and preserves formatted links', async t => {
+    const page = await openPage(t, '<div id="editor"></div><script src="/static/wangEditor/' + file + '"></script>')
+    await page.evaluate(() => {
+      const editor = window.editor = new wangEditor('#editor')
+      editor.config.menus = ['bold', 'link', 'image']
+      editor.config.customAlert = message => { window.notice = message }
+      editor.config.customUploadImg = (files, insert) => insert('/uploads/Local.png')
+      editor.config.printLog = false
+      editor.create()
+    })
+    const root = page.locator('.w-e-text')
+    await root.click()
+    const image = '<img src="https://img.example/x.png">'
+    for (const html of [image, '<p>' + image + '</p>', '<div><a href="/docs">' + image + '</a></div>']) {
+      await root.evaluate((el, html) => {
+        editor.txt.clear()
+        editor.selection.createRangeByElem(editor.$textElem.children().first(), true, true)
+        editor.selection.restoreSelection()
+        const data = new DataTransfer()
+        data.setData('text/html', '<!--StartFragment-->' + html + '<!--EndFragment-->')
+        data.items.add(new File(['test'], 'image.png', {type:'image/png'}))
+        el.dispatchEvent(new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true}))
+      }, html)
+      await root.locator('img[src="/uploads/Local.png"]').waitFor({state:'attached'})
+      assert.equal(await root.locator('img').count(), 1, html)
+    }
+    await root.evaluate(el => {
+      editor.txt.html('<p>前缀 <strong>A &amp; B</strong> 后缀</p>')
+      const range = document.createRange()
+      range.selectNodeContents(el.querySelector('strong').firstChild)
+      const sel = window.getSelection()
+      sel.removeAllRanges()
+      sel.addRange(range)
+      editor.selection.saveRange()
+    })
+    await page.locator('.w-e-icon-link').first().click()
+    const input = page.locator('input[id^="input-link"]')
+    const button = page.locator('button[id^="btn-ok"]')
+    await input.fill('ftp://files.example/test')
+    await button.click()
+    assert.ok(await page.evaluate(() => !!window.notice))
+    assert.equal(await root.locator('a').count(), 0)
+    await input.fill('https://docs.example/?a=1&b=2')
+    await button.click()
+    assert.equal(await root.locator('a').textContent(), 'A & B')
+    assert.equal(await root.locator('strong').textContent(), 'A & B')
+    assert.equal(await root.locator('a').getAttribute('href'), 'https://docs.example/?a=1&b=2')
+    await root.click()
+    await root.evaluate(el => {
+      const data = new DataTransfer()
+      data.setData('text/plain', 'ftp://files.example/test')
+      el.dispatchEvent(new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true}))
+    })
+    assert.equal(await root.locator('a[href^="ftp:"]').count(), 0)
+    assert.ok((await root.textContent()).includes('ftp://files.example/test'))
+    await root.evaluate(el => {
+      editor.txt.html('<p>first<br><img src="/uploads/pic.png" alt="pic" data-extra="remove">last</p>')
+      const p = el.querySelector('p')
+      const range = document.createRange()
+      range.setStart(p.firstChild, 0)
+      range.setEnd(p.lastChild, 4)
+      const sel = window.getSelection()
+      sel.removeAllRanges()
+      sel.addRange(range)
+      editor.selection.saveRange()
+    })
+    await page.locator('.w-e-icon-link').first().click()
+    await input.fill('https://docs.example/inline')
+    await button.click()
+    assert.equal(await root.locator('a').textContent(), 'firstlast')
+    assert.equal(await root.locator('a br').count(), 1)
+    assert.equal(await root.locator('a img[src="/uploads/pic.png"][alt="pic"]:not([data-extra])').count(), 1)
+    await root.evaluate(el => {
+      const sel = getSelection()
+      sel.collapse(el.querySelector('a').firstChild, 2)
+      editor.selection.saveRange()
+      editor.menus.changeActive()
+    })
+    await page.locator('.w-e-icon-link').first().click()
+    await page.locator('button[id^="btn-del"]').click()
+    assert.equal(await root.locator('a').count(), 0)
+    assert.equal(await root.locator('p br + img[src="/uploads/pic.png"]').count(), 1)
+    assert.equal(await root.textContent(), 'firstlast')
+
+
+  })
+}
+
+test('import form sends the selected visibility and shows missing space in its own dialog', async t => {
+  const tpl = fs.readFileSync(path.join(root, 'views/book/index.tpl'), 'utf8')
+  const form = tpl.match(/<form [^>]*id="importBookDialogForm"[\s\S]+?<\/form>/)[0].replace(/{{.*?}}/g, '')
+  const extra = tpl.match(/'uploadExtraData' : (function \(\) \{[\s\S]*?return book;\s*\})/)[1]
+  const click = tpl.match(/\.on\("click","#btnImportBook",(function \(\) \{[\s\S]*?\})\).on\("fileuploaderror"/)[1].replace(/{{.*?}}/g, 'required')
+  const page = await openPage(t, form +
+    '<script src="/static/jquery/1.12.4/jquery.min.js"></script><script src="/static/bootstrap/js/bootstrap.min.js"></script>' +
+    '<script src="/static/bootstrap/plugins/bootstrap-fileinput/4.4.7/js/fileinput.min.js"></script><script src="/static/js/main.js"></script>')
+  await page.addScriptTag({content: "$('#import-book-upload').fileinput({uploadUrl:'/book/users/import',showPreview:false,uploadExtraData:" + extra +
+    "}); $('#btnImportBook').on('click'," + click + ');'})
+  await page.locator('#btnImportBook').click()
+  assert.equal(await page.locator('#import-book-form-error-message').textContent(), 'required')
+  assert.deepEqual(await page.evaluate(() => {
+    const input = $('#import-book-upload').data('fileinput')
+    const form = $('#importBookDialogForm')
+    form.find('select').html('<option selected value="1">space</option>')
+    return ['1','0'].map(value => {
+      form.find('input[name="privately_owned"][value="' + value + '"]').prop('checked', true)
+      input.formdata = new FormData()
+      input._uploadExtra('first', 0)
+      return input.formdata.get('privately_owned')
+    })
+  }), ['1', '0'])
 })

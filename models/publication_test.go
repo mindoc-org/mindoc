@@ -1,6 +1,8 @@
 package models
 
 import (
+	"github.com/beego/beego/v2/server/web"
+	"github.com/mindoc-org/mindoc/conf"
 	"os"
 	"path/filepath"
 	"strings"
@@ -107,5 +109,44 @@ func TestDocumentPublicationFailure(t *testing.T) {
 	doc.Processor()
 	if strings.Contains(doc.Release, "<div>") || !strings.Contains(doc.Release, "新正文") {
 		t.Fatal("legacy content should be readable as plain text")
+	}
+}
+
+func TestSiteImageExport(t *testing.T) {
+	oldDir, oldConfig := conf.WorkingDirectory, web.AppConfig
+	t.Cleanup(func() { conf.WorkingDirectory, web.AppConfig = oldDir, oldConfig })
+	conf.WorkingDirectory = t.TempDir()
+	cfg := filepath.Join(conf.WorkingDirectory, "app.conf")
+	if err := os.WriteFile(cfg, []byte("baseurl=http://127.0.0.1:8181/wiki\ncdnimg=https://images.example/cdn\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := web.LoadAppConfig("ini", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(conf.WorkingDirectory, "uploads"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(conf.WorkingDirectory, "uploads", "Img A.png"), []byte("local"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"http://127.0.0.1:8181/wiki", "/wiki", "", "https://images.example/cdn"} {
+		dir := t.TempDir()
+		src := prefix + "/uploads/Img%20A.png?q=abc"
+		got, err := exportBody(`<img src="`+src+`">`, dir)
+		if err != nil || !strings.Contains(got, "Images/uploads/Img") {
+			t.Errorf("export %s: %s, %v", prefix, got, err)
+		}
+		if path := markdownImage(src, dir, dir); !strings.HasPrefix(path, "uploads/Img") {
+			t.Errorf("not bundled: %s", path)
+		}
+	}
+	for _, prefix := range []string{"http://127.0.0.1:8182/wiki", "http://127.0.0.1:8181/other", "//images.example/cdn", "https://images.example/cdn-other"} {
+		if _, err := copyExportImage(prefix+"/uploads/Img%20A.png", t.TempDir()); err == nil {
+			t.Errorf("foreign prefix: %s", prefix)
+		}
+	}
+	doc := Document{Release: `<div class="attach-list"></div><img src="/uploads/ImgABC.png?sig=XyZ">`}
+	if got := doc.Processor().Release; !strings.Contains(got, "https://images.example/cdn/uploads/ImgABC.png?sig=XyZ") {
+		t.Errorf("CDN path changed: %s", got)
 	}
 }
