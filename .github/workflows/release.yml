@@ -1,6 +1,8 @@
 name: Release
 
 on:
+  # Explicit image-only recovery, from an existing formal release tag.
+  workflow_dispatch:
   pull_request:
     branches: [master]
     paths:
@@ -30,15 +32,27 @@ jobs:
           version=$(cat VERSION)
           [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test -s "docs/releases/$version.md"
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            test "$GITHUB_REF_TYPE" = tag
             test "$GITHUB_REF_NAME" = "$version"
             git merge-base --is-ancestor HEAD origin/master
           fi
-          python3 tools/asset-history.py
-          git diff --exit-code -- internal/upgrade/stock.json
+          # A historical tag must not regenerate its resource history from newer releases.
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            python3 tools/asset-history.py
+            git diff --exit-code -- internal/upgrade/stock.json
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check existing release for image-only recovery
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --json tagName,isDraft,isPrerelease |
+            jq -e --arg tag "$GITHUB_REF_NAME" '.tagName == $tag and (.isDraft or .isPrerelease | not)'
 
   package:
+    if: github.event_name != 'workflow_dispatch'
     needs: prepare
     runs-on: ubuntu-24.04
     strategy:
@@ -196,3 +210,42 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$VERSION" --verify-tag --latest --title "MinDoc $VERSION" \
             --notes-file "../docs/releases/$VERSION.md" "${files[@]}" SHA256SUMS
+
+  images:
+    if: github.ref_type == 'tag'
+    needs: prepare
+    uses: ./.github/workflows/docker-build.yml
+
+  publish-image:
+    needs: [prepare, publish, images]
+    if: >-
+      !cancelled() && github.ref_type == 'tag' &&
+      needs.prepare.result == 'success' && needs.images.result == 'success' &&
+      ((github.event_name == 'push' && needs.publish.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && needs.publish.result == 'skipped'))
+    concurrency:
+      group: ghcr-mindoc-publish
+      queue: max
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: docker-*
+          path: images
+          merge-multiple: true
+      - name: Assemble the tested images
+        run: bash tools/docker-manifest.sh
+      - name: Publish version and update latest only for the current release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          bash tools/docker-publish.sh "$VERSION" "docker://$image"

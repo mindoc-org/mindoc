@@ -129,7 +129,7 @@ func initialization(install bool) {
 	}
 	lang, _ := web.AppConfig.String("default_lang")
 	if members == 0 || spaces == 0 {
-		if err := i18n.SetMessage(lang, conf.WorkingDir("conf", "lang", lang+".ini")); err != nil {
+		if err := i18n.SetMessage(lang, conf.AssetPath("conf/lang", lang+".ini")); err != nil {
 			panic(fmt.Errorf("initialize locale error: %s", err))
 		}
 	}

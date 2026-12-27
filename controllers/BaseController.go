@@ -2,6 +2,8 @@ package controllers
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"strings"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/beego/beego/v2/core/logs"
 	"github.com/beego/beego/v2/server/web"
+	"github.com/beego/beego/v2/server/web/context"
 	"github.com/beego/i18n"
 	"github.com/mindoc-org/mindoc/conf"
 	"github.com/mindoc-org/mindoc/models"
@@ -28,10 +31,69 @@ type BaseController struct {
 	Lang                  string
 }
 
-type CookieRemember struct {
-	MemberId int
-	Account  string
-	Time     time.Time
+type cookieRemember struct {
+	MemberId   int
+	Expires    time.Time
+	Credential []byte
+}
+
+func credentialTag(member *models.Member) []byte {
+	mac := hmac.New(sha256.New, []byte(conf.GetAppKey()))
+	mac.Write([]byte(member.Account + "\x00" + member.AuthMethod + "\x00" + member.Password))
+	return mac.Sum(nil)
+}
+
+func (c *BaseController) rememberMember(member *models.Member, lifetime time.Duration) error {
+	remember := cookieRemember{member.MemberId, time.Now().Add(lifetime), credentialTag(member)}
+	value, err := utils.Encode(remember)
+	if err != nil {
+		return err
+	}
+	c.SetSecureCookie(conf.GetAppKey(), "login", value, int(lifetime/time.Second), "/", "", c.Ctx.Input.Scheme() == "https", true)
+	return nil
+}
+
+// CurrentMember shares one lookup between the route filter and the controller.
+// Account disablement, role changes and password resets take effect on the next request.
+func CurrentMember(ctx *context.Context) *models.Member {
+	if m, ok := ctx.Input.GetData("currentMember").(*models.Member); ok {
+		return m
+	}
+	var member *models.Member
+	defer func() { ctx.Input.SetData("currentMember", member) }()
+	session, _ := ctx.Input.Session(conf.LoginSessionName).(models.Member)
+	id := session.MemberId
+	var remember cookieRemember
+	if id <= 0 {
+		if ctx.Input.Cookie("login") == "" {
+			return nil
+		}
+		value, ok := ctx.GetSecureCookie(conf.GetAppKey(), "login")
+		if !ok || utils.Decode(value, &remember) != nil || remember.MemberId <= 0 || !remember.Expires.After(time.Now()) {
+			return nil
+		}
+		id = remember.MemberId
+	}
+	m, err := models.NewMember().Find(id)
+	if err != nil || m.Status != 0 {
+		return nil
+	}
+	if session.MemberId > 0 {
+		if !m.AcceptsSession(session) {
+			return nil
+		}
+		if session.Password != m.Password {
+			ctx.Output.Session(conf.LoginSessionName, *m)
+		}
+	} else {
+		if !hmac.Equal(remember.Credential, credentialTag(m)) {
+			return nil
+		}
+		ctx.Output.Session(conf.LoginSessionName, *m)
+		ctx.Output.Session("uid", m.MemberId)
+	}
+	member = m
+	return member
 }
 
 // Prepare 预处理.
@@ -46,23 +108,10 @@ func (c *BaseController) Prepare() {
 	c.EnableAnonymous = false
 	c.EnableDocumentHistory = false
 
-	if member, ok := c.GetSession(conf.LoginSessionName).(models.Member); ok && member.MemberId > 0 {
-		c.Member = &member
+	c.Member = CurrentMember(c.Ctx)
+	if c.Member != nil {
 		c.Data["Member"] = c.Member
-	} else {
-		var remember CookieRemember
-		// //如果Cookie中存在登录信息，从cookie中获取用户信息
-		if cookie, ok := c.GetSecureCookie(conf.GetAppKey(), "login"); ok {
-			if err := utils.Decode(cookie, &remember); err == nil {
-				if member, err := models.NewMember().Find(remember.MemberId); err == nil {
-					c.Member = member
-					c.Data["Member"] = member
-					c.SetMember(*member)
-				}
-			}
-		}
 	}
-	conf.BaseUrl = c.BaseUrl()
 	c.Data["BaseUrl"] = c.BaseUrl()
 
 	if options, err := models.NewOption().All(); err == nil {
@@ -171,15 +220,10 @@ func (c *BaseController) ExecuteViewPathTemplate(tplName string, data interface{
 }
 
 func (c *BaseController) BaseUrl() string {
-	baseUrl := web.AppConfig.DefaultString("baseurl", "")
-	if baseUrl != "" {
-		if strings.HasSuffix(baseUrl, "/") {
-			baseUrl = strings.TrimSuffix(baseUrl, "/")
-		}
-	} else {
-		baseUrl = c.Ctx.Input.Scheme() + "://" + c.Ctx.Request.Host
+	if base := conf.SiteURL(); base != "" {
+		return base
 	}
-	return baseUrl
+	return c.Ctx.Input.Scheme() + "://" + c.Ctx.Request.Host
 }
 
 // 显示错误信息页面.
@@ -190,7 +234,7 @@ func (c *BaseController) ShowErrorPage(errCode int, errMsg string) {
 	c.Data["ErrorCode"] = errCode
 
 	var buf bytes.Buffer
-	exeData := map[string]interface{}{"ErrorMessage": errMsg, "ErrorCode": errCode, "BaseUrl": conf.BaseUrl, "Lang": c.Lang}
+	exeData := map[string]interface{}{"ErrorMessage": errMsg, "ErrorCode": errCode, "BaseUrl": c.BaseUrl(), "Lang": c.Lang}
 
 	if err := web.ExecuteViewPathTemplate(&buf, "errors/error.tpl", web.BConfig.WebConfig.ViewsPath, exeData); err != nil {
 		c.Abort("500")

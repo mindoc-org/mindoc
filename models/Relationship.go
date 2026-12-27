@@ -37,7 +37,7 @@ func (m *Relationship) TableUnique() [][]string {
 }
 
 func (m *Relationship) QueryTable() orm.QuerySeter {
-	return orm.NewOrm().QueryTable(m.TableNameWithPrefix())
+	return orm.NewOrm().QueryTable(m)
 }
 func NewRelationship() *Relationship {
 	return &Relationship{}
@@ -46,7 +46,7 @@ func NewRelationship() *Relationship {
 func (m *Relationship) Find(id int) (*Relationship, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("relationship_id", id).One(m)
+	err := o.QueryTable(m).Filter("relationship_id", id).One(m)
 	return m, err
 }
 
@@ -54,7 +54,7 @@ func (m *Relationship) Find(id int) (*Relationship, error) {
 func (m *Relationship) FindFounder(book_id int) (*Relationship, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("book_id", book_id).Filter("role_id", 0).One(m)
+	err := o.QueryTable(m).Filter("book_id", book_id).Filter("role_id", 0).One(m)
 
 	return m, err
 }
@@ -68,7 +68,7 @@ func (m *Relationship) UpdateRoleId(bookId, memberId int, roleId conf.BookRole) 
 		logs.Error("UpdateRoleId => ", err)
 		return m, errors.New("项目不存在")
 	}
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("member_id", memberId).Filter("book_id", bookId).One(m)
+	err := o.QueryTable(m).Filter("member_id", memberId).Filter("book_id", bookId).One(m)
 
 	if err == orm.ErrNoRows {
 		m = NewRelationship()
@@ -97,7 +97,7 @@ func (m *Relationship) FindForRoleId(bookId, memberId int) (conf.BookRole, error
 
 	relationship := NewRelationship()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("book_id", bookId).Filter("member_id", memberId).One(relationship)
+	err := o.QueryTable(m).Filter("book_id", bookId).Filter("member_id", memberId).One(relationship)
 
 	if err != nil {
 		return conf.BookRoleNoSpecific, err
@@ -108,7 +108,7 @@ func (m *Relationship) FindForRoleId(bookId, memberId int) (conf.BookRole, error
 func (m *Relationship) FindByBookIdAndMemberId(book_id, member_id int) (*Relationship, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("book_id", book_id).Filter("member_id", member_id).One(m)
+	err := o.QueryTable(m).Filter("book_id", book_id).Filter("member_id", member_id).One(m)
 
 	return m, err
 }
@@ -132,7 +132,7 @@ func (m *Relationship) Update(txOrm orm.TxOrmer) error {
 func (m *Relationship) DeleteByBookIdAndMemberId(book_id, member_id int) error {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("book_id", book_id).Filter("member_id", member_id).One(m)
+	err := o.QueryTable(m).Filter("book_id", book_id).Filter("member_id", member_id).One(m)
 
 	if err == orm.ErrNoRows {
 		return errors.New("用户未参与该项目")
@@ -155,7 +155,7 @@ func (m *Relationship) Transfer(book_id, founder_id, receive_id int) error {
 
 	founder := NewRelationship()
 
-	err := ormer.QueryTable(m.TableNameWithPrefix()).Filter("book_id", book_id).Filter("member_id", founder_id).One(founder)
+	err := ormer.QueryTable(m).Filter("book_id", book_id).Filter("member_id", founder_id).One(founder)
 
 	if err != nil {
 		return err
@@ -165,7 +165,7 @@ func (m *Relationship) Transfer(book_id, founder_id, receive_id int) error {
 	}
 	receive := NewRelationship()
 
-	err = ormer.QueryTable(m.TableNameWithPrefix()).Filter("book_id", book_id).Filter("member_id", receive_id).One(receive)
+	err = ormer.QueryTable(m).Filter("book_id", book_id).Filter("member_id", receive_id).One(receive)
 
 	if err != orm.ErrNoRows && err != nil {
 		return err

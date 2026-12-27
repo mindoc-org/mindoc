@@ -48,13 +48,31 @@ MinDoc 的前身是 [SmartWiki](https://github.com/lifei6671/SmartWiki) 文档�
 
 ## 发布包
 
-[最新正式版](https://github.com/mindoc-org/mindoc/releases/latest)提供 Linux amd64、Linux musl amd64 和 Windows 32/64 位程序及 `SHA256SUMS`。升级前请先查看对应版本的 Release 说明。Docker 用户可从对应标签的干净源码执行 `docker compose build mindoc`，已有站点请保留自己的 Compose 配置及挂载。
+[最新正式版](https://github.com/mindoc-org/mindoc/releases/latest)提供 Linux amd64、Linux musl amd64 和 Windows 32/64 位程序及 `SHA256SUMS`。升级前请先查看对应版本的 Release 说明。Docker 用户请查看下方的镜像部署说明，已有站点请保留自己的 Compose 配置及挂载。
 
 维护者更新根目录 `VERSION`（例如 `v2.3.0`）并编写 `docs/releases/<版本>.md`，通过 PR 核验打包、安装及升级清单。CI 通过并合入 `master` 后，在该提交创建并推送同名附注标签。GitHub Actions 的 Release 工作流会重新打包，验证安装后上传四个包和校验文件并发布正式版。
 
 ## 升级与资源迁移
 
 官方二进制包和 Docker 镜像内置静态资源、模板、语言包和分词词典。用户选择并下载目标版本后，首次启动会在接收请求前完成迁移。大站点请为索引重建预留维护时间和数据库事务日志空间。
+
+### 从 v2.3.0 升级时的兼容性检查
+
+- **启动权限**　完整的 v2.3.0 数据库可直接升级，账号保留日常读写权限即可，首次安装或更早版本缺少表和字段时仍需建表和修改表结构的权限。升级前请备份数据库和站点目录。
+- **只读资源**　官方发布版支持资源目录只读和 Linux 单文件只读挂载。程序会在 `runtime/upgrade/assets/` 生成受影响目录的完整副本。指向原静态目录或其子目录的 `StaticDir` 映射会一同切换。请为副本留出空间。若由反向代理直接托管旧的 `/static` 目录，请改为转发给 MinDoc 或同步新版静态文件，再刷新 CDN 缓存。
+- **运行目录**　资源可直接更新、无需生成私有副本或隔离旧导出包时，可沿用链接到其他磁盘的 `runtime`。需要写入私有升级数据时，`runtime` 应为独立目录或挂载点。请确保服务账号能读写运行目录。
+- **旧导出包**　正常项目目录中的旧导出包会自动移入私有归档。若 `uploads/books/<项目编号>` 是符号链接或 Windows 目录联接，程序会提示具体目录并停止启动。请先将旧 `book.zip` 移出公开目录，再将链接改成实际目录。
+- **共享缓存**　新版按站点密钥、数据库和表前缀隔离应用缓存，升级后会自动重新填充。同一站点的多实例应共用密钥，不同站点请使用独立密钥。Redis 应用缓存连接或认证失败时，首次启动暂时禁用缓存，热重载保留上次可用的缓存设置。Redis 会话配置独立生效。
+- **资源维护**　启动时自动校验副本，损坏时重新生成，后续重启复用已修复的副本。没有其他实例使用副本时，程序会清理过期副本。请勿直接修改副本。修改原目录中的主题后重启即可生效。自定义文件会保留，若 `runtime/upgrade/incoming/` 不可写，程序会记录警告并跳过供合并的新版文件。
+- **配置更新**　热重载时若配置解析失败，运行中的站点会保留原设置并记录错误。直接编辑配置文件时，请在重启前修正日志中提示的配置错误。数据库连接与表前缀、时区、日志、`enablexsrf`、资源映射、监听端口和会话设置在重启后生效。
+- **登录和回滚**　新密码使用 Argon2id。旧密码在本地登录成功后自动迁移。系统在原有的 `member_token` 表中保存迁移凭据，保留仍有效的服务端会话。主动改密、管理员改密或重置密码后，旧重置链接全部失效，其他会话仍需重新登录。升级后首次访问受保护的私有项目可能需要重新输入项目密码或打开原分享链接。回滚旧程序时须还原同一时间点的数据库，旧程序无法验证迁移后的密码。旧版“记住登录”凭据会失效。请及时修改安装时的管理员初始密码。
+- **站点配置**　设置对外访问的完整 `baseurl`，反向代理应只接受站点域名。单实例自动生成登录签名密钥 `runtime/remember.key`，请持久化并限制读取权限。多实例应为所有实例配置同一高强度随机 `app_key` 或 `MINDOC_APP_KEY`。
+- **文章密码**　升级前已解锁的密码文章需要重新输入一次访问密码。作者修改访问密码后，原授权对正文和附件同时失效。
+- **第三方登录**　企业微信和钉钉的授权回调需要发起登录的浏览器会话。请同步升级自定义主题的 `views/account/auth2_callback.tpl`，绑定与自动注册均使用 POST 并提交页面中的 `flow` 字段。授权凭据与密码重置链接分开校验。授权状态和待绑定凭据分别有效 15 分钟，使用后删除，过期记录在下次发起授权时清理。升级前已打开的授权窗口需重新发起登录。自动注册不再分配通用密码。旧账号若登录名与绑定的第三方用户 ID 相同，且仍使用旧版自动注册密码，请通过第三方登录、邮箱重置或管理员设置新密码。LDAPS 会校验证书和主机名，使用私有 CA 时请先将证书加入系统信任库。
+- **自定义 HTTP 认证**　旧配置未指定 `http_login_sign` 时沿用 `legacy`，只为兼容原有接口。两种模式都需要非空共享密钥，接口地址的查询参数不能重复表单中的 `account`、`password`、`time`、`sn`。旧版 MD5 签名无法保护明文传输的密码，请使用 HTTPS、更换示例密钥，并在认证服务支持后切换到 HMAC。新配置默认 `hmac-sha256`，须设置 HTTPS 地址和独立的 `http_login_secret`。服务端取 `account`、`password`、`time` 三个字段，按 Go `url.Values.Encode()` 的顺序和转义方式编码，以共享密钥计算 HMAC-SHA256，将小写十六进制结果与 `sn` 做恒定时间比较，并检查 Unix 秒时间戳的有效期。接口直接返回 HTTP 200 和 JSON 数字字段 `errcode=200` 表示认证成功。不会跟随重定向或自动切回旧签名。
+- **邮件**　找回密码需要配置含协议和域名的完整 `baseurl`（二级目录需包含路径前缀）。仅配置相对路径或留空时，系统会拒绝发送重置邮件。`NONE` 支持不提供 AUTH 的匿名中继。提供 AUTH 且使用账号凭据时，须支持 STARTTLS 或使用 `SSL`。重置链接按 `mail_expired` 设置的分钟数过期，`mail_number` 按登记邮箱限制每小时申请次数。
+- **导入导出**　自定义 `views/book/index.tpl` 需在上传时提交 `privately_owned`，公开为 `0`，私有为 `1`。未指定或值无效时按私有导入。ZIP 导入上限为 10,000 个条目，单文件 32 MiB，解压总量 128 MiB。附件遵循 `upload_file_ext`。ZIP 导入和 Markdown 导出保留外部图片链接。电子书转换不跟随图片重定向，排除本机及内网地址，仅下载不超过 32 MiB 的 PNG、JPEG、GIF、WebP 和 BMP。与站点或图片 CDN 配置的协议、主机、端口和路径前缀匹配的本站上传图片直接从本地打包，内网部署也适用。其他内网图片请先上传到本站。
+- **编辑器**　升级后清理 CDN 缓存并刷新编辑页面。超长代码块会保留原文，跳过自动高亮。
 
 ### 升级已有站点
 
@@ -84,9 +102,9 @@ echo "$backup"
 
 ### 自动迁移范围
 
-- Docker 启动时保留已有的 `conf/app.conf`。缺少该文件时，先从挂载目录的 `conf/app.conf.example` 创建配置，缺少模板时才使用镜像内置模板。使用非 root 用户或只读根文件系统时，请确保上述六个挂载目录对运行账号可写。
-- 数据库账号需要建表、加列和读写权限。启动时同步表结构，给文档新增可空的 `published_markdown`。已有草稿和已发布 HTML 保留。文档重新发布前，读者导出的 Markdown 使用已发布 HTML，编辑者仍可导出草稿。
-- 发布版按路径和内容校验官方文件，只更新已识别的旧版文件并补齐缺失项。保留现有 `conf/app.conf` 和自定义文件。同名文件有修改时，日志会提示将新版副本放入 `runtime/upgrade/incoming/`。请按差异合并，尤其注意自定义编辑器脚本和模板。符号链接目录需自行核对。
+- Docker 启动时保留已有的 `conf/app.conf`。缺少该文件时，需要可写的 `conf`，优先使用挂载目录的 `conf/app.conf.example`，其次使用镜像内置模板。请保持 `runtime`、`uploads` 和 SQLite 数据库所在目录可写。`static`、`views` 和已有配置可只读。
+- 完整 v2.3.0 数据库只需要日常读写权限，包括 PostgreSQL 对应序列的使用权限。首次安装或旧库缺少表、列时才需要建表或修改表结构。更早版本缺少 `published_markdown` 时会补齐该列，保留草稿和已发布 HTML。文档重新发布前，读者导出的 Markdown 使用已发布 HTML，编辑者仍可导出草稿。运行过含 `auth2_flow` 表的中间版本时，程序会清理本站已停用的临时授权记录。
+- 发布版按路径和内容校验官方文件，只更新已识别的旧版文件并补齐缺失项。保留现有 `conf/app.conf` 和自定义文件。同名文件有修改时，日志会提示将新版副本放入 `runtime/upgrade/incoming/`。请按差异合并，尤其注意自定义编辑器脚本和模板。生成副本时可读取指向同一资源目录内的相对符号链接。越界链接、循环链接和特殊文件会阻止副本生成，需按日志核对。
 - 旧版共享导出包 `uploads/books/<项目 ID>/book.zip` 会先复制到 `runtime/upgrade/legacy-exports/`，写入成功后再移除原文件。请勿将 `runtime` 映射为公开静态目录。其他上传文件、会话及自定义主题不受影响。文件缓存会使用独立的 `beego-sha256` 子目录。
 - 系统只在缺少对应版本记录时全量重建已发布内容的搜索索引。索引和 `migrations` 表中的完成记录在同一个事务内提交。正常重启不会再次全量重建。需要强制重建时，停服后执行 `./mindoc reindex` 或 `docker compose run --rm --no-deps mindoc reindex`。
 
@@ -183,7 +201,36 @@ mail_expired=30
 
 
 # 使用Docker部署
-如果是Docker用户，可参考项目内置的Dockerfile文件自行编译镜像(编译命令见Dockerfile文件底部注释，仅供参考)。
+从启用 GHCR 的首个正式版本起，镜像 `ghcr.io/mindoc-org/mindoc` 同时包含 Linux amd64、arm64。Docker 按主机架构自动选择。生产环境建议使用 Release 对应的完整版本标签。历史版本不会自动补发镜像，也可从对应标签的干净源码执行 `docker compose build mindoc`。
+
+```bash
+# 在已发布镜像的正式版本源码目录中执行
+docker pull "ghcr.io/mindoc-org/mindoc:$(cat VERSION)"
+```
+
+使用预构建镜像时，把 `docker-compose.yml` 中的 `build: .` 替换为 `image: ghcr.io/mindoc-org/mindoc:版本标签`，保留原有六个数据目录、端口及环境变量。不要删除卷。旧版 `/mindoc-sync-host` 部署需先按上文备份并迁移。
+
+### 镜像发布与验收
+
+PR 在原生 amd64、arm64 环境构建和验证，使用本地目录演练发布，不推送镜像。CI 覆盖全新安装、非 root 只读部署、自定义文件、v2.3.0 非默认数据库升级及连续三次重启。每次启动都通过 HTTP 登录并检查旧草稿、Markdown ZIP 和 EPUB、PDF、MOBI、DOCX 下载。
+
+Trivy 必须识别 Ubuntu 软件包和当前架构的 MinDoc 二进制文件，有可修复的高危或严重漏洞会阻止推送。独立安装的 Calibre 按实际版本用 Grype 检查已知漏洞，高危或严重结果会阻止推送。仅对 9.21.0 的三个旧挂载助手告警（CVE-2011-4124、4125、4126），在镜像内核实不含挂载助手及特权程序后逐条记录为不适用。
+
+正式版本标签通过现有 Release 校验后启动构建。GitHub Release 发布成功且两个架构均通过验证后，才将同一批镜像组合为多架构清单，推送版本标签，当前最新正式版同时更新 `latest`。版本标签及 `latest` 的写入串行执行。首次发布后维护者需确认 GHCR 包的可见性为 Public，匿名用户才能直接拉取。
+
+如果只有镜像发布失败，30 天内优先重跑失败的任务，复用正式版归档。归档不可用时，可对包含此流程且已有正式 Release 的标签执行 `gh workflow run release.yml --ref <正式版本标签>`，从对应源码重新构建、扫描、验证并补发镜像。手动补发不会重建 GitHub Release 或再次上传二进制包。
+
+### Docker 导出与字体
+
+只读根目录部署需保证 `/mindoc/runtime` 可写。容器在系统临时目录或用户主目录不可写时使用该卷中的私有目录。旧配置显式指定的 `TMPDIR` 需保持可写。使用 Compose 示例时，启用电子书导出需设置 `MINDOC_ENABLE_EXPORT=true`。
+
+镜像内置文泉驿中文字体，不再分发宋体。依赖 SimSun 的自定义模板可能出现换行和分页变化。如持有相应使用授权，请将宿主机的字体只读挂载到容器，例如把以下条目追加到原有 `volumes` 列表，保留所有原有数据卷。
+
+```yaml
+- /path/to/simsun.ttc:/usr/local/share/fonts/simsun.ttc:ro
+```
+
+### 常用环境变量
 
 在启动镜像时需要提供如下的常用环境变量(全部支持的环境变量请参考: [`conf/app.conf.example`](https://github.com/mindoc-org/mindoc/blob/master/conf/app.conf.example))：
 ```ini
@@ -196,12 +243,6 @@ MINDOC_DB_PASSWORD          数据库密码
 MINDOC_PORT                 程序监听端口
 MINDOC_ENABLE_EXPORT        开启导出，默认 false
 ```
-
-使用仓库中的 `docker-compose.yml` 时，将 `image` 改为目标版本。首次安装也请持久化全部六个目录。已有站点见上文的升级步骤。
-
-#### dockerfile内容参考
-- [无需代理直接加速各种 GitHub 资源拉取 | 国内镜像赋能 | 助力开发](https://blog.frytea.com/archives/504/)
-- [阿里云 - Ubuntu 镜像](https://developer.aliyun.com/mirror/ubuntu)
 
 ### docker-compose 一键安装
 
@@ -359,7 +400,7 @@ mcp_api_key="${MINDOC_MCP_API_KEY||demo-mcp-api-key}"
      - 编译后除二进制文件外还需更新三个文件: conf/lang/en-us.ini,zh-cn.ini; attach_list.tpl
      - 若不想重新编译，也可通过database/clean.py，手动执行对无引用图片/附件的文件清理和数据库记录双向清理。
 - 若采用nginx二级部署，以yourpath/为例，需修改
-     - conf/app.conf修改：`baseurl="/yourpath"`
+     - conf/app.conf 可设置 `baseurl="/yourpath"`。启用邮件找回密码或第三方登录时，请使用完整地址，如 `baseurl="https://docs.example.org/yourpath"`。
      - static/js/kancloud.js文件中`url: "/comment/xxxxx` => `url: "/yourpath" + "/comment/xxxxx`, 共两处
 
      - nginx端口代理示例:

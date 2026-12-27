@@ -2,7 +2,10 @@
 package conf
 
 import (
+	"crypto/rand"
+	"log"
 	"strings"
+	"sync"
 
 	"fmt"
 	"os"
@@ -79,13 +82,37 @@ var (
 	ConfigurationFile = "./conf/app.conf"
 	WorkingDirectory  = "./"
 	LogFile           = "./runtime/logs"
-	BaseUrl           = ""
 	AutoLoadDelay     = 0
 )
 
-// app_key
+// Use an installation-specific signing key when the operator has not set one.
+var siteCookieKey = sync.OnceValue(func() string {
+	path := WorkingDir("runtime", "remember.key")
+	data, err := os.ReadFile(path)
+	if err == nil && len(data) >= 26 {
+		return string(data)
+	}
+	key := rand.Text()
+	if os.IsNotExist(err) {
+		if err = os.MkdirAll(filepath.Dir(path), 0700); err == nil {
+			file, createErr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if createErr == nil {
+				_, writeErr := file.WriteString(key)
+				if closeErr := file.Close(); writeErr == nil && closeErr == nil {
+					return key
+				}
+			}
+		}
+	}
+	log.Print("无法持久化登录签名密钥，重启后需重新登录。请检查 runtime/remember.key 或设置 app_key")
+	return key
+})
+
 func GetAppKey() string {
-	return web.AppConfig.DefaultString("app_key", "mindoc")
+	if key := web.AppConfig.DefaultString("app_key", os.Getenv("MINDOC_APP_KEY")); key != "" && key != "mindoc" {
+		return key
+	}
+	return siteCookieKey()
 }
 
 func GetDatabasePrefix() string {
@@ -231,43 +258,21 @@ func CONF(key string, value ...string) string {
 	return web.AppConfig.DefaultString(key, defaultValue)
 }
 
-// 重写生成URL的方法，加上完整的域名
-func URLFor(endpoint string, values ...interface{}) string {
-	baseUrl := web.AppConfig.DefaultString("baseurl", "")
-	pathUrl := web.URLFor(endpoint, values...)
+// 后台任务只使用配置的站点地址，未配置时生成站内相对地址。
+func SiteURL() string {
+	return strings.TrimSuffix(web.AppConfig.DefaultString("baseurl", ""), "/")
+}
 
-	if baseUrl == "" {
-		baseUrl = BaseUrl
+func URLFor(endpoint string, values ...interface{}) string {
+	path := web.URLFor(endpoint, values...)
+	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+		return path
 	}
-	if strings.HasPrefix(pathUrl, "http://") {
-		return pathUrl
-	}
-	if strings.HasPrefix(pathUrl, "/") && strings.HasSuffix(baseUrl, "/") {
-		return baseUrl + pathUrl[1:]
-	}
-	if !strings.HasPrefix(pathUrl, "/") && !strings.HasSuffix(baseUrl, "/") {
-		return baseUrl + "/" + pathUrl
-	}
-	return baseUrl + web.URLFor(endpoint, values...)
+	return SiteURL() + "/" + strings.TrimPrefix(path, "/")
 }
 
 func URLForNotHost(endpoint string, values ...interface{}) string {
-	baseUrl := web.AppConfig.DefaultString("baseurl", "")
-	pathUrl := web.URLFor(endpoint, values...)
-
-	if baseUrl == "" {
-		baseUrl = "/"
-	}
-	if strings.HasPrefix(pathUrl, "http://") {
-		return pathUrl
-	}
-	if strings.HasPrefix(pathUrl, "/") && strings.HasSuffix(baseUrl, "/") {
-		return baseUrl + pathUrl[1:]
-	}
-	if !strings.HasPrefix(pathUrl, "/") && !strings.HasSuffix(baseUrl, "/") {
-		return baseUrl + "/" + pathUrl
-	}
-	return baseUrl + web.URLFor(endpoint, values...)
+	return URLFor(endpoint, values...)
 }
 
 func URLForWithCdnImage(p string) string {
@@ -301,7 +306,7 @@ func URLForWithCdnCss(p string, v ...string) string {
 	if strings.HasPrefix(p, "http://") || strings.HasPrefix(p, "https://") {
 		return p
 	}
-	filePath := WorkingDir(p)
+	filePath := staticFilePath(p)
 
 	if f, err := os.Stat(filePath); err == nil && !strings.Contains(p, "?") && len(v) > 0 && v[0] == "version" {
 		p = p + fmt.Sprintf("?v=%s", f.ModTime().Format("20060102150405"))
@@ -333,7 +338,7 @@ func URLForWithCdnJs(p string, v ...string) string {
 		return p
 	}
 
-	filePath := WorkingDir(p)
+	filePath := staticFilePath(p)
 
 	if f, err := os.Stat(filePath); err == nil && !strings.Contains(p, "?") && len(v) > 0 && v[0] == "version" {
 		p = p + fmt.Sprintf("?v=%s", f.ModTime().Format("20060102150405"))
@@ -358,6 +363,34 @@ func URLForWithCdnJs(p string, v ...string) string {
 		return cdn + "/" + p
 	}
 	return cdn + p
+}
+
+// AssetDirs is set once at startup, only for read-only packaged resources.
+var AssetDirs map[string]string
+
+func AssetPath(group string, parts ...string) string {
+	dir := AssetDirs[group]
+	if dir == "" {
+		dir = WorkingDir(group)
+	}
+	return filepath.Join(append([]string{dir}, parts...)...)
+}
+
+func staticFilePath(p string) string {
+	urlPath := "/" + strings.TrimPrefix(p, "/")
+	var best, dir string
+	for prefix, mapped := range web.BConfig.WebConfig.StaticDir {
+		if len(prefix) > len(best) && strings.HasPrefix(urlPath, prefix+"/") {
+			best, dir = prefix, mapped
+		}
+	}
+	if dir != "" {
+		return filepath.Join(dir, strings.TrimPrefix(urlPath, best+"/"))
+	}
+	if rel, ok := strings.CutPrefix(urlPath, "/static/"); ok {
+		return AssetPath("static", rel)
+	}
+	return WorkingDir(p)
 }
 
 func WorkingDir(elem ...string) string {

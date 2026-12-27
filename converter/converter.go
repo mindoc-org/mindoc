@@ -29,8 +29,6 @@ type Converter struct {
 	Debug          bool
 	GeneratedCover string
 	ProcessNum	 	int		//并发的任务数量
-	process 	chan func()
-	limitChan		chan bool
 }
 
 //目录结构
@@ -106,8 +104,6 @@ func NewConverter(configFile string, debug ...bool) (converter *Converter, err e
 				BasePath: basepath,
 				Debug:    db,
 				ProcessNum: 1,
-				process: make(chan func(),4),
-				limitChan: make(chan bool,1),
 			}
 		}
 	}
@@ -119,19 +115,6 @@ func (convert *Converter) Convert() (err error) {
 	if !convert.Debug { //调试模式下不删除生成的文件
 		defer convert.converterDefer() //最后移除创建的多余而文件
 	}
-	if convert.process == nil{
-		convert.process = make(chan func(),4)
-	}
-	if convert.limitChan == nil {
-		if convert.ProcessNum <= 0 {
-			convert.ProcessNum = 1
-		}
-		convert.limitChan = make(chan bool,convert.ProcessNum)
-		for i := 0; i < convert.ProcessNum;i++{
-			convert.limitChan <- true
-		}
-	}
-
 	if err = convert.generateMimeType(); err != nil {
 		return
 	}
@@ -154,80 +137,44 @@ func (convert *Converter) Convert() (err error) {
 	//将当前文件夹下的所有文件压缩成zip包，然后直接改名成content.epub
 	f := filepath.Join(convert.OutputPath, "content.epub")
 	os.Remove(f) //如果原文件存在了，则删除;
-	if err = ziptil.Zip(convert.BasePath,f); err == nil {
-		//创建导出文件夹
-		os.Mkdir(convert.BasePath+"/"+output, os.ModePerm)
-		if len(convert.Config.Format) > 0 {
-			var errs []string
-
-			go func(convert *Converter) {
-				for _, v := range convert.Config.Format {
-					fmt.Println("convert to " + v)
-					switch strings.ToLower(v) {
-					case "epub":
-						convert.process  <- func() {
-							if err = convert.convertToEpub(); err != nil {
-								errs = append(errs, err.Error())
-								fmt.Println("转换EPUB文档失败：" + err.Error())
-							}
-						}
-
-					case "mobi":
-						convert.process <- func() {
-							if err = convert.convertToMobi(); err != nil {
-								errs = append(errs, err.Error())
-								fmt.Println("转换MOBI文档失败：" + err.Error())
-							}
-						}
-					case "pdf":
-						convert.process <- func() {
-							if err = convert.convertToPdf(); err != nil {
-								fmt.Println("转换PDF文档失败：" + err.Error())
-								errs = append(errs, err.Error())
-							}
-						}
-					case "docx":
-						convert.process <- func() {
-							if err = convert.convertToDocx(); err != nil {
-								fmt.Println("转换WORD文档失败：" + err.Error())
-								errs = append(errs, err.Error())
-							}
-						}
-					}
-				}
-				close(convert.process)
-			}(convert)
-
-			group :=  sync.WaitGroup{}
-			for {
-				action, isClosed := <-convert.process
-				if action == nil && !isClosed {
-					break;
-				}
-				group.Add(1)
-				<- convert.limitChan
-				go func(group *sync.WaitGroup) {
-					action()
-					group.Done()
-					convert.limitChan <- true
-				}(&group)
-			}
-
-			group.Wait()
-
-			if len(errs) > 0 {
-				err = errors.New(strings.Join(errs, "\n"))
-			}
-		} else {
-			err = convert.convertToPdf()
-			if err != nil {
-				fmt.Println(err)
-			}
-		}
-	} else {
-		fmt.Println("压缩目录出错" + err.Error())
+	if err = ziptil.Zip(convert.BasePath, f); err != nil {
+		return err
 	}
-	return
+	if err = os.MkdirAll(filepath.Join(convert.OutputPath, output), 0755); err != nil {
+		return err
+	}
+
+	formats := convert.Config.Format
+	if len(formats) == 0 {
+		formats = []string{"pdf"}
+	}
+	actions := map[string]func() error{
+		"epub": convert.convertToEpub,
+		"mobi": convert.convertToMobi,
+		"pdf":  convert.convertToPdf,
+		"docx": convert.convertToDocx,
+	}
+	// Each format writes one file and owns one result slot, regardless of finish order.
+	errs := make([]error, len(formats))
+	slots := make(chan struct{}, min(max(convert.ProcessNum, 1), len(actions)))
+	var group sync.WaitGroup
+	for i, format := range formats {
+		name := strings.ToLower(format)
+		action := actions[name]
+		if action == nil {
+			continue
+		}
+		delete(actions, name)
+		slots <- struct{}{}
+		group.Go(func() {
+			defer func() { <-slots }()
+			if e := action(); e != nil {
+				errs[i] = fmt.Errorf("%s: %w", name, e)
+			}
+		})
+	}
+	group.Wait()
+	return errors.Join(errs...)
 }
 
 //删除生成导出文档而创建的文件

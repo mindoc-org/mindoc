@@ -50,7 +50,7 @@ var techTermWhitelist = map[string]bool{
 // getDictDir 获取词典目录
 func getDictDir() string {
 	// 使用项目根目录下的 lib/jieba 目录
-	return filepath.Join(conf.WorkingDirectory, "lib", "jieba")
+	return conf.AssetPath("lib", "jieba")
 }
 
 func dictionaryPaths() []string {

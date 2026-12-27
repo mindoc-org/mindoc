@@ -14,9 +14,18 @@ if [[ ! -e conf/app.conf && ! -L conf/app.conf ]]; then
     fi
     (umask 077; cp --no-clobber "$template" conf/app.conf)
 fi
+# Only the six data mounts may be writable. Keep temporary exports off public mounts.
+if [[ -z ${TMPDIR:-} && ! -w /tmp ]]; then
+    export TMPDIR=/mindoc/runtime/tmp
+    (umask 077; mkdir -p "$TMPDIR")
+fi
+if [[ -z ${HOME:-} || ! -w $HOME ]]; then
+    export HOME=/mindoc/runtime/calibre-home
+    (umask 077; mkdir -p "$HOME")
+fi
 if [[ "${1:-}" == "reindex" ]]; then
-    exec ./mindoc_linux_amd64 "$@"
+    exec ./mindoc "$@"
 fi
 
 # 同一进程先迁移资源和数据库，再启动服务。仅空库初始化管理员和示例项目。
-exec ./mindoc_linux_amd64 -bootstrap "$@"
+exec ./mindoc -bootstrap "$@"

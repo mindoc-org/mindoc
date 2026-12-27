@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mindoc-org/mindoc/conf"
+	"github.com/beego/beego/v2/server/web"
 )
 
 func TestSafetyProcessorRejectsUnparseableHTML(t *testing.T) {
@@ -27,9 +27,9 @@ func TestEditorFragmentPreservesSourceLayout(t *testing.T) {
 }
 
 func TestSafetyProcessor(t *testing.T) {
-	original := conf.BaseUrl
-	t.Cleanup(func() { conf.BaseUrl = original })
-	conf.BaseUrl = "https://docs.example.org"
+	original := web.AppConfig.DefaultString("baseurl", "")
+	t.Cleanup(func() { web.AppConfig.Set("baseurl", original) })
+	web.AppConfig.Set("baseurl", "https://docs.example.org")
 
 	input := `<div class="markdown-toc">目录</div><h1>标题</h1>` +
 		`<a href="/docs/start">站内</a><a href="https://example.com">站外</a>` +

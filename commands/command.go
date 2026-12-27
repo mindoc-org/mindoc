@@ -357,7 +357,7 @@ func RegisterFunction() {
 		if i18n.IsExist(lang) {
 			continue
 		}
-		if err := i18n.SetMessage(lang, conf.WorkingDir("conf", "lang", lang+".ini")); err != nil {
+		if err := i18n.SetMessage(lang, conf.AssetPath("conf/lang", lang+".ini")); err != nil {
 			logs.Error("Fail to set message file: " + err.Error())
 			return
 		}
@@ -373,6 +373,39 @@ func RegisterFunction() {
 	if err != nil {
 		logs.Error("error: Fail to set i18n_map, " + err.Error())
 	}
+}
+
+// Keep the shared snapshot lock until the server process exits.
+var assetLease *os.File
+
+// Keep theme aliases (including aliases of a subdirectory) on the same
+// verified files as /static. Leave independently hosted directories alone.
+func mapStaticAliases(routes map[string]string, source, snapshot string) error {
+	if snapshot == "" {
+		return nil
+	}
+	base, err := filepath.Abs(source)
+	if err != nil {
+		return err
+	}
+	realBase, baseErr := filepath.EvalSymlinks(base)
+	for prefix, dir := range routes {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(base, abs)
+		if (err != nil || !filepath.IsLocal(rel)) && baseErr == nil {
+			// Themes may point to static/js via a link outside static.
+			if target, e := filepath.EvalSymlinks(abs); e == nil {
+				rel, err = filepath.Rel(realBase, target)
+			}
+		}
+		if err == nil && filepath.IsLocal(rel) {
+			routes[prefix] = filepath.Join(snapshot, rel)
+		}
+	}
+	return nil
 }
 
 // 解析命令
@@ -393,9 +426,12 @@ func ResolveCommand(args []string) {
 		}
 	}
 
-	if err := upgrade.Prepare(conf.WorkingDirectory); err != nil {
+	assets, lease, err := upgrade.Prepare(conf.WorkingDirectory)
+	if err != nil {
 		log.Fatal("资源迁移失败，修复后重新启动: ", err)
 	}
+	conf.AssetDirs = assets
+	assetLease = lease
 	command := ""
 	if len(os.Args) > 1 {
 		command = os.Args[1]
@@ -403,7 +439,7 @@ func ResolveCommand(args []string) {
 	install := *bootstrap || command == "install"
 	if conf.ConfigurationFile == "" {
 		conf.ConfigurationFile = conf.WorkingDir("conf", "app.conf")
-		config := conf.WorkingDir("conf", "app.conf.example")
+		config := conf.AssetPath("conf/app.conf.example")
 		if _, err := os.Lstat(conf.ConfigurationFile); command == "install" && os.IsNotExist(err) {
 			if err := copyInitialConfig(config, conf.ConfigurationFile); err != nil {
 				log.Fatal("初始化配置失败: ", err)
@@ -411,7 +447,7 @@ func ResolveCommand(args []string) {
 		}
 	}
 
-	if err := web.LoadAppConfig("ini", conf.ConfigurationFile); err != nil {
+	if err := conf.LoadSiteConfig(conf.ConfigurationFile); err != nil {
 		log.Fatal("An error occurred:", err)
 	}
 	if conf.LogFile == "" {
@@ -430,26 +466,28 @@ func ResolveCommand(args []string) {
 		logs.Error("创建上传目录失败: %v", err)
 	}
 
-	web.BConfig.WebConfig.StaticDir["/static"] = filepath.Join(conf.WorkingDirectory, "static")
+	if err := mapStaticAliases(web.BConfig.WebConfig.StaticDir, conf.WorkingDir("static"), assets["static"]); err != nil {
+		log.Fatal("解析静态目录映射失败: ", err)
+	}
+	web.BConfig.WebConfig.StaticDir["/static"] = conf.AssetPath("static")
 	web.BConfig.WebConfig.StaticDir["/uploads"] = uploads
-	web.BConfig.WebConfig.ViewsPath = conf.WorkingDir("views")
+	web.BConfig.WebConfig.ViewsPath = conf.AssetPath("views")
 	web.BConfig.WebConfig.Session.SessionCookieSameSite = http.SameSiteDefaultMode
 	var upload_file_size = conf.GetUploadFileSize()
 	if upload_file_size > web.BConfig.MaxUploadSize {
 		web.BConfig.MaxUploadSize = upload_file_size
 	}
 
-	fonts := conf.WorkingDir("static", "fonts")
+	fonts := conf.AssetPath("static", "fonts")
 
 	if !filetil.FileExists(fonts) {
 		log.Fatal("Font path not exist.")
 	}
-	if err := gocaptcha.ReadFonts(filepath.Join(conf.WorkingDirectory, "static", "fonts"), ".ttf"); err != nil {
+	if err := gocaptcha.ReadFonts(fonts, ".ttf"); err != nil {
 		log.Fatal("读取字体失败 ->", err)
 	}
 
 	newSQLite := RegisterDataBase()
-	RegisterCache()
 	// Windows 目录挂载到 Docker Desktop 后，新文件首次写入时 inode 可能变化。
 	// 仅在新库建表时避免复用旧句柄，建表后恢复 database/sql 的默认连接池。
 	if newSQLite {
@@ -461,14 +499,36 @@ func ResolveCommand(args []string) {
 	}
 	RegisterLogger(conf.LogFile)
 	initialization(install)
+	if err := models.RetireLegacyAuth2Flows(); err != nil {
+		logs.Warn("清理旧版第三方登录临时数据失败，下次启动时重试: %v", err)
+	}
 	if err := models.MigratePublishedSearch(command == "reindex"); err != nil {
 		log.Fatal("升级失败，服务未启动。请修复后重试: ", err)
 	}
 	if command != "reindex" && command != "install" && command != "update" {
+		RegisterCache()
 		models.InitializeMissingIndexes()
 	}
 
 	ModifyPassword()
+}
+
+func cacheNamespace() string {
+	get := func(key string) string { return web.AppConfig.DefaultString(key, "") }
+	site := cache.Namespace("mindoc/cache/site/v1", conf.GetAppKey())
+	adapter := strings.ToLower(get("db_adapter"))
+	database := get("db_database")
+	if adapter == "sqlite3" {
+		database, _, _ = strings.Cut(database, "?")
+		if strings.HasPrefix(database, "./") {
+			database = filepath.Join(conf.WorkingDirectory, database)
+		}
+		if abs, err := filepath.Abs(database); err == nil {
+			database = abs
+		}
+		return cache.Namespace(site, adapter, database, conf.GetDatabasePrefix())
+	}
+	return cache.Namespace(site, adapter, get("db_host"), get("db_port"), database, get("db_username"), conf.GetDatabasePrefix())
 }
 
 // 注册缓存管道
@@ -498,7 +558,7 @@ func RegisterCache() {
 		bc, err := json.Marshal(&fileConfig)
 		if err != nil {
 			logs.Error("初始化file缓存失败:", err)
-			os.Exit(1)
+			return
 		}
 
 		if err := fileCache.StartAndGC(string(bc)); err != nil {
@@ -507,7 +567,7 @@ func RegisterCache() {
 			return
 		}
 
-		cache.Init(fileCache)
+		cache.InitSite(fileCache, cacheNamespace())
 
 	} else if cacheProvider == "memory" {
 		cacheInterval := web.AppConfig.DefaultInt("cache_memory_interval", 60)
@@ -515,38 +575,17 @@ func RegisterCache() {
 		beegoCache.DefaultEvery = cacheInterval
 		cache.Init(memory)
 	} else if cacheProvider == "redis" {
-		var redisConfig struct {
-			Conn     string `json:"conn"`
-			Password string `json:"password"`
-			DbNum    string `json:"dbNum"`
-			Key      string `json:"key"`
+		db, err := strconv.Atoi(web.AppConfig.DefaultString("cache_redis_db", "0"))
+		if err != nil || db < 0 {
+			logs.Error("Redis 数据库编号无效，保留原缓存设置")
+			return
 		}
-		//设置Redis前缀
-		if key := web.AppConfig.DefaultString("cache_redis_prefix", ""); key != "" {
-			redisConfig.Key = key // 设置Redis前缀，替代原来的 redis.DefaultKey
+		prefix := web.AppConfig.DefaultString("cache_redis_prefix", "mindoc::cache")
+		if err := cache.InitRedis(web.AppConfig.DefaultString("cache_redis_host", "127.0.0.1:6379"),
+			web.AppConfig.DefaultString("cache_redis_password", ""), db, prefix+":"+cacheNamespace()); err != nil {
+			logs.Error("%v，保留原缓存设置", err)
+			return
 		}
-		redisConfig.DbNum = "0"
-		redisConfig.Conn = web.AppConfig.DefaultString("cache_redis_host", "")
-		if pwd := web.AppConfig.DefaultString("cache_redis_password", ""); pwd != "" {
-			redisConfig.Password = pwd
-		}
-		if dbNum := web.AppConfig.DefaultInt("cache_redis_db", 0); dbNum > 0 {
-			redisConfig.DbNum = strconv.Itoa(dbNum)
-		}
-
-		bc, err := json.Marshal(&redisConfig)
-		if err != nil {
-			logs.Error("初始化Redis缓存失败:", err)
-			os.Exit(1)
-		}
-		redisCache, err := beegoCache.NewCache("redis", string(bc))
-
-		if err != nil {
-			logs.Error("初始化Redis缓存失败:", err)
-			os.Exit(1)
-		}
-
-		cache.Init(redisCache)
 	} else if cacheProvider == "memcache" {
 
 		var memcacheConfig struct {
@@ -556,17 +595,17 @@ func RegisterCache() {
 
 		bc, err := json.Marshal(&memcacheConfig)
 		if err != nil {
-			logs.Error("初始化 Memcache 缓存失败 ->", err)
-			os.Exit(1)
+			logs.Error("初始化 Memcache 缓存失败，保留原缓存设置")
+			return
 		}
 		memcache, err := beegoCache.NewCache("memcache", string(bc))
 
 		if err != nil {
-			logs.Error("初始化 Memcache 缓存失败 ->", err)
-			os.Exit(1)
+			logs.Error("初始化 Memcache 缓存失败，保留原缓存设置")
+			return
 		}
 
-		cache.Init(memcache)
+		cache.InitSite(memcache, cacheNamespace())
 
 	} else {
 		cache.Init(&cache.NullCache{})
@@ -584,6 +623,7 @@ func RegisterAutoLoadConfig() {
 
 		if err != nil {
 			logs.Error("创建配置文件监控器失败 ->", err)
+			return
 		}
 		go func() {
 			for {
@@ -591,12 +631,11 @@ func RegisterAutoLoadConfig() {
 				case ev := <-watcher.Event:
 					//如果是修改了配置文件
 					if ev.IsModify() {
-						if err := web.LoadAppConfig("ini", conf.ConfigurationFile); err != nil {
+						if err := conf.ReloadSiteConfig(nil); err != nil {
 							logs.Error("An error occurred ->", err)
 							continue
 						}
 						RegisterCache()
-						RegisterLogger("")
 						logs.Info("配置文件已加载 ->", conf.ConfigurationFile)
 					} else if ev.IsRename() {
 						_ = watcher.WatchFlags(conf.ConfigurationFile, fsnotify.FSN_MODIFY|fsnotify.FSN_RENAME)

@@ -1,7 +1,7 @@
 package controllers
 
 import (
-	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -9,10 +9,10 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,7 +26,6 @@ import (
 	"github.com/mindoc-org/mindoc/conf"
 	"github.com/mindoc-org/mindoc/models"
 	"github.com/mindoc-org/mindoc/utils"
-	"github.com/mindoc-org/mindoc/utils/cryptil"
 	"github.com/mindoc-org/mindoc/utils/filetil"
 	"github.com/mindoc-org/mindoc/utils/gopool"
 	"github.com/mindoc-org/mindoc/utils/pagination"
@@ -125,8 +124,6 @@ func (c *DocumentController) CheckPassword() {
 
 	// You have not logged in and need to log in again.
 	if !c.EnableAnonymous && !c.isUserLoggedIn() {
-		logs.Info("You have not logged in and need to log in again(SessionId: %s).",
-			c.CruSession.SessionID(context.TODO()))
 		c.JsonResult(6000, i18n.Tr(c.Lang, "message.need_relogin"))
 		return
 	}
@@ -141,7 +138,7 @@ func (c *DocumentController) CheckPassword() {
 	if book.BookPassword != password {
 		c.JsonResult(5001, i18n.Tr(c.Lang, "message.wrong_password"))
 	} else {
-		c.SetSession(identify, password)
+		c.SetSession(bookReadKey(book.BookId), password)
 		c.JsonResult(0, "OK")
 	}
 }
@@ -166,85 +163,49 @@ func (c *DocumentController) Read() {
 
 	c.TplName = fmt.Sprintf("document/%s_read.tpl", bookResult.Theme)
 
-	doc := models.NewDocument()
-	if docId, err := strconv.Atoi(id); err == nil {
-		doc, err = doc.FromCacheById(docId)
-		if err != nil || doc == nil {
-			logs.Error("从缓存中读取文档时失败 ->", err)
+	doc, err := models.NewDocument().ReadPublished(bookResult.BookId, id)
+	if err != nil {
+		if err == orm.ErrNoRows {
 			c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.doc_not_exist"))
-			return
+		} else {
+			logs.Error("从数据库查询文档时出错 ->", err)
+			c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.unknown_exception"))
 		}
-	} else {
-		doc, err = doc.FromCacheByIdentify(id, bookResult.BookId)
-		if err != nil || doc == nil {
-			if err == orm.ErrNoRows {
-				c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.doc_not_exist"))
-			} else {
-				logs.Error("从数据库查询文档时出错 ->", err)
-				c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.unknown_exception"))
-			}
-			return
-		}
+		return
 	}
-
-	if doc.BookId != bookResult.BookId {
-		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.doc_not_exist"))
-	}
-	// 复用阅读页的项目目录，拒绝已删除或已改名的旧缓存。
 	treeJson, err := models.NewDocument().FindDocumentTree2(bookResult.BookId)
 	if err != nil {
 		c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.build_doc_tree_error"))
 		return
 	}
-	found := false
-	for _, node := range treeJson {
-		if node.DocumentId == doc.DocumentId && node.Identify == doc.Identify {
-			doc.ViewCount = node.ViewCount
-			found = true
-			break
-		}
-	}
-	if !found {
+	// 正文与目录分两次读取，中间可能发生删除或改名。
+	if !slices.ContainsFunc(treeJson, func(node *models.DocumentTree) bool {
+		return node.DocumentId == doc.DocumentId && node.Identify == doc.Identify
+	}) {
 		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.doc_not_exist"))
 		return
 	}
 	doc.Lang = c.Lang
 	doc.Processor()
 
-	attach, err := models.NewAttachment().FindListByDocumentId(doc.DocumentId)
+	attach, err := models.NewAttachment().FindListByDocumentId(doc.BookId, doc.DocumentId)
 	if err == nil {
 		doc.AttachList = attach
 	}
 
-	// prev,next
-	res := getTreeRecursive(treeJson, 0)
-	flat := make([]DocumentTreeFlatten, 0)
-	Flatten(res, &flat)
-	var index int
-	for i, v := range flat {
-		if v.DocumentId == doc.DocumentId {
-			index = i
-		}
-	}
+	flat := make([]DocumentTreeFlatten, 0, len(treeJson))
+	Flatten(getTreeRecursive(treeJson, 0), &flat)
+	index := slices.IndexFunc(flat, func(v DocumentTreeFlatten) bool { return v.DocumentId == doc.DocumentId })
+	// 旧数据的父目录可能已缺失。仍可通过原链接阅读，隐藏无关的前后篇。
 	var PrevName, PrevPath, NextName, NextPath string
-	if index == 0 {
-		c.Data["PrevName"] = ""
-		PrevName = ""
-	} else {
-		c.Data["PrevPath"] = identify + "/" + flat[index-1].Identify
-		c.Data["PrevName"] = flat[index-1].DocumentName
-		PrevPath = identify + "/" + flat[index-1].Identify
-		PrevName = flat[index-1].DocumentName
+	if index > 0 {
+		PrevName, PrevPath = flat[index-1].DocumentName, identify+"/"+flat[index-1].Identify
 	}
-	if index == len(flat)-1 {
-		c.Data["NextName"] = ""
-		NextName = ""
-	} else {
-		c.Data["NextPath"] = identify + "/" + flat[index+1].Identify
-		c.Data["NextName"] = flat[index+1].DocumentName
-		NextPath = identify + "/" + flat[index+1].Identify
-		NextName = flat[index+1].DocumentName
+	if index >= 0 && index+1 < len(flat) {
+		NextName, NextPath = flat[index+1].DocumentName, identify+"/"+flat[index+1].Identify
 	}
+	c.Data["PrevName"], c.Data["PrevPath"] = PrevName, PrevPath
+	c.Data["NextName"], c.Data["NextPath"] = NextName, NextPath
 
 	doc.IncrViewCount(doc.DocumentId)
 	doc.ViewCount = doc.ViewCount + 1
@@ -264,7 +225,9 @@ func (c *DocumentController) Read() {
 		data.DocId = doc.DocumentId
 		data.DocIdentify = doc.Identify
 		data.DocTitle = doc.DocumentName
-		data.Body = doc.Release + "<div class='wiki-bottom-left'>" + i18n.Tr(c.Lang, "doc.prev") + "： <a href='/docs/" + PrevPath + "' rel='prev'>" + PrevName + "</a><br />" + i18n.Tr(c.Lang, "doc.next") + "： <a href='/docs/" + NextPath + "' rel='next'>" + NextName + "</a><br /></div>"
+		data.Body = doc.Release + fmt.Sprintf("<div class='wiki-bottom-left'>%s： <a href='/docs/%s' rel='prev'>%s</a><br />%s： <a href='/docs/%s' rel='next'>%s</a><br /></div>",
+			i18n.Tr(c.Lang, "doc.prev"), template.HTMLEscapeString(PrevPath), template.HTMLEscapeString(PrevName),
+			i18n.Tr(c.Lang, "doc.next"), template.HTMLEscapeString(NextPath), template.HTMLEscapeString(NextName))
 		data.Title = doc.DocumentName + " - Powered by MinDoc"
 		data.Version = doc.Version
 		data.ViewCount = doc.ViewCount
@@ -321,20 +284,11 @@ func getTreeRecursive(list []*models.DocumentTree, parentId int) (res []*models.
 }
 
 // 递归将树状结构体转换为扁平结构体数组
-// func Flatten(list []*models.DocumentTree, flattened *[]DocumentTreeFlatten) (flatten *[]DocumentTreeFlatten) {
 func Flatten(list []*models.DocumentTree, flattened *[]DocumentTreeFlatten) {
-	// Treeslice := make([]*DocumentTreeFlatten, 0)
 	for _, v := range list {
-		tree := make([]DocumentTreeFlatten, 1)
-		tree[0].DocumentId = v.DocumentId
-		tree[0].DocumentName = v.DocumentName
-		tree[0].Identify = v.Identify
-		*flattened = append(*flattened, tree...)
-		if len(v.Children) > 0 {
-			Flatten(v.Children, flattened)
-		}
+		*flattened = append(*flattened, DocumentTreeFlatten{DocumentId: v.DocumentId, DocumentName: v.DocumentName, Identify: v.Identify})
+		Flatten(v.Children, flattened)
 	}
-	return
 }
 
 func (c *DocumentController) resolveEditDocument(bookId int, id string) (*models.Document, error) {
@@ -514,14 +468,13 @@ func (c *DocumentController) Create() {
 		c.JsonResult(6003, i18n.Tr(c.Lang, "message.doc_not_exist"))
 		return
 	}
-	previous := *document
 
 	document.MemberId = c.Member.MemberId
 	document.BookId = bookId
 
 	document.Identify = docIdentify
 
-	document.Version = max(previous.Version+1, time.Now().Unix())
+	document.Version = max(document.Version+1, time.Now().Unix())
 	document.DocumentName = docName
 	document.ParentId = parentId
 
@@ -537,20 +490,39 @@ func (c *DocumentController) Create() {
 		logs.Error("添加或更新文档时出错 -> ", err)
 		c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
 	} else {
-		if previous.DocumentId > 0 {
-			previous.InvalidateCache()
-		}
 		c.JsonResult(0, "ok", document)
 	}
+}
+
+func saveUpload(root *os.Root, header *multipart.FileHeader, path string) error {
+	src, err := header.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if err := root.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	dst, err := root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, src)
+	if closeErr := dst.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		root.Remove(path)
+	}
+	return err
 }
 
 // 上传附件或图片
 func (c *DocumentController) Upload() {
 	identify := c.GetString("identify")
 	docId, _ := c.GetInt("doc_id")
-	isAttach := true
 
-	if identify == "" {
+	if !filepath.IsLocal(identify) || identify == "." || strings.ContainsAny(identify, "/\\:") {
 		c.JsonResult(6001, i18n.Tr(c.Lang, "message.param_error"))
 	}
 
@@ -571,25 +543,64 @@ func (c *DocumentController) Upload() {
 		return
 	}
 
-	result2 := []map[string]interface{}{}
-	var result map[string]interface{}
-	for i, _ := range files {
-		//for each fileheader, get a handle to the actual file
-		file, err := files[i].Open()
+	bookId := 0
 
-		defer file.Close()
+	// 如果是超级管理员，则不判断权限
+	if c.Member.IsAdministrator() {
+		book, err := models.NewBook().FindByFieldFirst("identify", identify)
 
 		if err != nil {
-			c.JsonResult(6002, err.Error())
+			c.JsonResult(6006, i18n.Tr(c.Lang, "message.doc_not_exist_or_no_permit"))
 		}
 
-		// defer file.Close()
+		bookId = book.BookId
+	} else {
+		book, err := models.NewBookResult().FindByIdentify(identify, c.Member.MemberId)
 
-		type Size interface {
-			Size() int64
+		if err != nil {
+			logs.Error("DocumentController.Edit => ", err)
+			if err == orm.ErrNoRows {
+				c.JsonResult(6006, i18n.Tr(c.Lang, "message.no_permission"))
+			}
+
+			c.JsonResult(6001, err.Error())
 		}
 
-		// if conf.GetUploadFileSize() > 0 && moreFile.Size > conf.GetUploadFileSize() {
+		// 如果没有编辑权限
+		if book.RoleId != conf.BookEditor && book.RoleId != conf.BookAdmin && book.RoleId != conf.BookFounder {
+			c.JsonResult(6006, i18n.Tr(c.Lang, "message.no_permission"))
+		}
+
+		bookId = book.BookId
+	}
+
+	if docId > 0 {
+		doc, err := models.NewDocument().Find(docId)
+		if err != nil {
+			c.JsonResult(6007, i18n.Tr(c.Lang, "message.doc_not_exist"))
+		}
+
+		if doc.BookId != bookId {
+			c.JsonResult(6008, i18n.Tr(c.Lang, "message.doc_not_belong_project"))
+		}
+	}
+
+	// 上传根目录本身可以是部署挂载点。目录创建、文件写入和失败清理都限制在该目录内。
+	uploadDir := conf.WorkingDir("uploads")
+	if err := os.MkdirAll(uploadDir, 0755); err != nil {
+		logs.Error("创建上传目录失败 -> ", err)
+		c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
+	}
+	root, err := os.OpenRoot(uploadDir)
+	if err != nil {
+		logs.Error("打开上传目录失败 -> ", err)
+		c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
+	}
+	defer root.Close()
+	result2 := []map[string]interface{}{}
+	var result map[string]interface{}
+	for i := range files {
+		isAttach := true
 		if conf.GetUploadFileSize() > 0 && files[i].Size > conf.GetUploadFileSize() {
 			c.JsonResult(6009, i18n.Tr(c.Lang, "message.upload_file_size_limit"))
 		}
@@ -597,7 +608,7 @@ func (c *DocumentController) Upload() {
 		// ext := filepath.Ext(moreFile.Filename)
 		ext := filepath.Ext(files[i].Filename)
 		//文件必须带有后缀名
-		if ext == "" {
+		if ext == "" || strings.ContainsAny(ext, "/\\:") {
 			c.JsonResult(6003, i18n.Tr(c.Lang, "message.upload_file_type_error"))
 		}
 		//如果文件类型设置为 * 标识不限制文件类型
@@ -605,50 +616,7 @@ func (c *DocumentController) Upload() {
 			c.JsonResult(6004, i18n.Tr(c.Lang, "message.upload_file_type_error"))
 		}
 
-		bookId := 0
-
-		// 如果是超级管理员，则不判断权限
-		if c.Member.IsAdministrator() {
-			book, err := models.NewBook().FindByFieldFirst("identify", identify)
-
-			if err != nil {
-				c.JsonResult(6006, i18n.Tr(c.Lang, "message.doc_not_exist_or_no_permit"))
-			}
-
-			bookId = book.BookId
-		} else {
-			book, err := models.NewBookResult().FindByIdentify(identify, c.Member.MemberId)
-
-			if err != nil {
-				logs.Error("DocumentController.Edit => ", err)
-				if err == orm.ErrNoRows {
-					c.JsonResult(6006, i18n.Tr(c.Lang, "message.no_permission"))
-				}
-
-				c.JsonResult(6001, err.Error())
-			}
-
-			// 如果没有编辑权限
-			if book.RoleId != conf.BookEditor && book.RoleId != conf.BookAdmin && book.RoleId != conf.BookFounder {
-				c.JsonResult(6006, i18n.Tr(c.Lang, "message.no_permission"))
-			}
-
-			bookId = book.BookId
-		}
-
-		if docId > 0 {
-			doc, err := models.NewDocument().Find(docId)
-			if err != nil {
-				c.JsonResult(6007, i18n.Tr(c.Lang, "message.doc_not_exist"))
-			}
-
-			if doc.BookId != bookId {
-				c.JsonResult(6008, i18n.Tr(c.Lang, "message.doc_not_belong_project"))
-			}
-		}
-
-		fileName := "m_" + cryptil.UniqueId() + "_r"
-		filePath := filepath.Join(conf.WorkingDirectory, "uploads", identify)
+		fileName := "m_" + rand.Text() + "_r"
 
 		//将图片和文件分开存放
 		attachment := models.NewAttachment()
@@ -664,49 +632,33 @@ func (c *DocumentController) Upload() {
 			attachment.ResourceType = "file"
 		}
 
-		filePath = strategy.GetFilePath(filePath, fileName, ext)
+		relative := strategy.GetFilePath(identify, fileName, ext)
 
-		path := filepath.Dir(filePath)
-
-		_ = os.MkdirAll(path, os.ModePerm)
-
-		//copy the uploaded file to the destination file
-		dst, err := os.Create(filePath)
-		defer dst.Close()
-		if _, err := io.Copy(dst, file); err != nil {
+		if err := saveUpload(root, files[i], relative); err != nil {
 			logs.Error("保存文件失败 -> ", err)
 			c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
+			return
 		}
 
 		attachment.BookId = bookId
-		// attachment.FileName = moreFile.Filename
 		attachment.FileName = files[i].Filename
 		attachment.CreateAt = c.Member.MemberId
 		attachment.FileExt = ext
-		attachment.FilePath = strings.TrimPrefix(filePath, conf.WorkingDirectory)
+		attachment.FilePath = string(filepath.Separator) + filepath.Join("uploads", relative)
 		attachment.DocumentId = docId
 
-		if fileInfo, err := os.Stat(filePath); err == nil {
-			attachment.FileSize = float64(fileInfo.Size())
-		}
-
-		if docId > 0 {
-			attachment.DocumentId = docId
-		}
+		attachment.FileSize = float64(files[i].Size)
 
 		if filetil.IsImageExt(files[i].Filename) || filetil.IsVideoExt(files[i].Filename) {
-			attachment.HttpPath = "/" + strings.Replace(strings.TrimPrefix(filePath, conf.WorkingDirectory), "\\", "/", -1)
-			if strings.HasPrefix(attachment.HttpPath, "//") {
-				attachment.HttpPath = conf.URLForWithCdnImage(string(attachment.HttpPath[1:]))
-			}
+			attachment.HttpPath = conf.URLForWithCdnImage(filepath.ToSlash(attachment.FilePath))
 
 			isAttach = false
 		}
 
-		err = attachment.Insert()
+		err := attachment.Insert()
 
 		if err != nil {
-			os.Remove(filePath)
+			root.Remove(relative)
 			logs.Error("文件保存失败 ->", err)
 			c.JsonResult(6006, i18n.Tr(c.Lang, "message.failed"))
 		}
@@ -828,25 +780,20 @@ func (c *DocumentController) RemoveAttachment() {
 		c.JsonResult(6003, i18n.Tr(c.Lang, "message.doc_not_exist"))
 	}
 
+	if attach.BookId == 0 || attach.BookId != document.BookId {
+		c.JsonResult(6002, i18n.Tr(c.Lang, "message.attachment_not_exist"))
+	}
 	if c.Member.Role != conf.MemberSuperRole {
-		rel, err := models.NewRelationship().FindByBookIdAndMemberId(document.BookId, c.Member.MemberId)
-		if err != nil {
-			logs.Error(err)
-			c.JsonResult(6004, i18n.Tr(c.Lang, "message.no_permission"))
-		}
-
-		if rel.RoleId == conf.BookObserver {
+		role, err := models.NewBook().FindForRoleId(document.BookId, c.Member.MemberId)
+		if err != nil || role == conf.BookObserver || c.Member.Role == conf.MemberReaderRole {
 			c.JsonResult(6004, i18n.Tr(c.Lang, "message.no_permission"))
 		}
 	}
-
 	err = attach.Delete()
 	if err != nil {
 		logs.Error(err)
 		c.JsonResult(6005, i18n.Tr(c.Lang, "message.failed"))
 	}
-
-	os.Remove(filepath.Join(conf.WorkingDirectory, attach.FilePath))
 
 	c.JsonResult(0, "ok", attach)
 }
@@ -971,7 +918,7 @@ func (c *DocumentController) Content() {
 	}
 
 	if c.Ctx.Input.IsPost() {
-		markdown := strings.TrimSpace(c.GetString("markdown", ""))
+		markdown := c.GetString("markdown", "")
 		content := c.GetString("html")
 		markdownTheme := c.GetString("markdown_theme", "theme__light")
 		version, _ := c.GetInt64("version", 0)
@@ -1038,7 +985,7 @@ func (c *DocumentController) Content() {
 
 		c.JsonResult(0, "ok", doc)
 	}
-	attach, err := models.NewAttachment().FindListByDocumentId(doc.DocumentId)
+	attach, err := models.NewAttachment().FindListByDocumentId(doc.BookId, doc.DocumentId)
 	if err == nil {
 		doc.AttachList = attach
 	}
@@ -1103,7 +1050,7 @@ func (c *DocumentController) Export() {
 		defer os.RemoveAll(dir)
 		withDrafts := c.Member != nil && (c.Member.IsAdministrator() ||
 			bookResult.RoleId == conf.BookFounder || bookResult.RoleId == conf.BookAdmin || bookResult.RoleId == conf.BookEditor)
-		p, err := bookResult.ExportMarkdown(dir, withDrafts)
+		p, err := bookResult.ExportMarkdown(dir, withDrafts, c.BaseUrl())
 		if err != nil {
 			logs.Error("导出 Markdown 失败: %v", err)
 			c.ShowErrorPage(500, i18n.Tr(c.Lang, "message.failed"))
@@ -1163,7 +1110,7 @@ func (c *DocumentController) QrCode() {
 		c.ShowErrorPage(404, i18n.Tr(c.Lang, "message.item_not_exist"))
 	}
 
-	uri := conf.URLFor("DocumentController.Index", ":key", identify)
+	uri := c.BaseUrl() + web.URLFor("DocumentController.Index", ":key", identify)
 	code, err := qr.Encode(uri, qr.L, qr.Unicode)
 	if err != nil {
 		logs.Error("生成二维码失败 ->", err)
@@ -1476,6 +1423,10 @@ func (c *DocumentController) Compare() {
 	}
 }
 
+func bookReadKey(id int) string {
+	return "book:read:" + strconv.Itoa(id)
+}
+
 // 判断用户是否可以阅读文档
 func (c *DocumentController) isReadable(identify, token string) *models.BookResult {
 	book, err := models.NewBook().FindByFieldFirst("identify", identify)
@@ -1521,15 +1472,15 @@ func (c *DocumentController) isReadable(identify, token string) *models.BookResu
 		}
 
 		// Use session in preference.
-		if tokenOrPassword, ok := c.GetSession(identify).(string); ok {
-			if strings.EqualFold(book.PrivateToken, tokenOrPassword) || strings.EqualFold(book.BookPassword, tokenOrPassword) {
+		if tokenOrPassword, ok := c.GetSession(bookReadKey(book.BookId)).(string); ok && tokenOrPassword != "" {
+			if book.PrivateToken == tokenOrPassword || book.BookPassword == tokenOrPassword {
 				return bookResult
 			}
 		}
 
 		// Next: Session not exist or not correct.
 		if book.PrivateToken != "" && book.PrivateToken == token {
-			c.SetSession(identify, token)
+			c.SetSession(bookReadKey(book.BookId), token)
 			return bookResult
 		} else if book.BookPassword != "" {
 			// Send a page for inputting password.
@@ -1543,7 +1494,7 @@ func (c *DocumentController) isReadable(identify, token string) *models.BookResu
 			c.CustomAbort(200, body)
 		} else {
 			// No permission to access this book.
-			logs.Info("尝试访问文档但权限不足 ->", identify, token)
+			logs.Info("尝试访问文档但权限不足 ->", identify)
 			c.ShowErrorPage(403, i18n.Tr(c.Lang, "message.no_permission"))
 		}
 	}
@@ -1552,12 +1503,9 @@ func (c *DocumentController) isReadable(identify, token string) *models.BookResu
 }
 
 func promptUserToLogIn(c *DocumentController) {
-	logs.Info("Access " + c.Ctx.Request.URL.RequestURI() + " not permitted.")
-	logs.Info("  Access will be redirected to login page(SessionId: " + c.CruSession.SessionID(context.TODO()) + ").")
-
 	if c.IsAjax() {
 		c.JsonResult(6000, i18n.Tr(c.Lang, "message.need_relogin"))
 	} else {
-		c.Redirect(conf.URLFor("AccountController.Login")+"?url="+url.PathEscape(conf.BaseUrl+c.Ctx.Request.URL.RequestURI()), 302)
+		c.Redirect(LoginURL(c.Ctx.Request), 302)
 	}
 }

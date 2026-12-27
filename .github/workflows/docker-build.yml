@@ -1,0 +1,95 @@
+name: Build Docker images
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Docker linux/${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            grype: eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe
+            trivy: 64bit
+            sha256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            grype: aa47fcf12b17facbb55c7d620ce2eb819e2bc4a2fd3f1b5a67c416532cb5f145
+            trivy: ARM64
+            sha256: fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
+    env:
+      IMAGE: localhost/mindoc:${{ matrix.arch }}
+      ARCH: ${{ matrix.arch }}
+      DOCKER_BUILD_RECORD_UPLOAD: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build native image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          tags: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=docker,dest=${{ runner.temp }}/${{ matrix.arch }}.tar
+          cache-from: type=gha,scope=mindoc-${{ matrix.arch }}
+          cache-to: type=gha,scope=mindoc-${{ matrix.arch }},mode=max
+      - name: Verify installation, v2.3.0 upgrade and restarts
+        run: |
+          if ! command -v pdftotext; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends poppler-utils
+          fi
+          docker load --input "$RUNNER_TEMP/$ARCH.tar"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/$ARCH"
+          bash tools/test-docker-upgrade.sh "$IMAGE"
+      - name: Scan image with Trivy
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          PLATFORM: ${{ matrix.trivy }}
+          SHA256: ${{ matrix.sha256 }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-$PLATFORM.tar.gz"
+          echo "$SHA256  trivy.tar.gz" | sha256sum -c -
+          tar -xzf trivy.tar.gz trivy
+          ./trivy image --list-all-pkgs --input "$ARCH.tar" --scanners vuln --no-progress \
+            --severity HIGH,CRITICAL --format json --output scan.json
+          python3 "$GITHUB_WORKSPACE/tools/check-image-scan.py" scan.json "$ARCH"
+      - name: Check bundled Calibre against known vulnerabilities
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SHA256: ${{ matrix.grype }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o grype.tar.gz "https://github.com/anchore/grype/releases/download/v0.124.0/grype_0.124.0_linux_$ARCH.tar.gz"
+          echo "$SHA256  grype.tar.gz" | sha256sum -c -
+          tar -xzf grype.tar.gz grype
+          version=$(docker run --rm --network none --entrypoint ebook-convert "$IMAGE" --version)
+          [[ "$version" =~ calibre[[:space:]]([0-9]+\.[0-9]+\.[0-9]+)\) ]]
+          calibre=${BASH_REMATCH[1]}
+          echo "Checking $version"
+          helper=$(docker run --rm --network none --entrypoint find "$IMAGE" /opt/calibre \
+            \( -iname '*mount*helper*' -o -perm /6000 \) -print)
+          ./grype "cpe:2.3:a:calibre-ebook:calibre:$calibre:*:*:*:*:*:*:*" -o json > calibre.json
+          python3 "$GITHUB_WORKSPACE/tools/check-image-scan.py" calibre.json "$calibre" "$helper"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.tar
+          compression-level: 1
+          retention-days: ${{ github.ref_type == 'tag' && 30 || 1 }}
+          if-no-files-found: error

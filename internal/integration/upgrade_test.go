@@ -28,6 +28,9 @@ func TestReleaseUpgrade(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
+	for _, prefix := range []string{"md_", "TeSt_"} {
+		t.Run("v2.3.0/"+prefix, func(t *testing.T) { testV230Startup(t, binary, prefix) })
+	}
 	database := "./database/mindoc.db"
 	run := func(command string, wantError string) {
 		t.Helper()
@@ -46,7 +49,7 @@ func TestReleaseUpgrade(t *testing.T) {
 		}
 	}
 	run("install", "")
-	for _, file := range []string{"static/js/markdown.js", "static/editor.md/editormd.min.js", "static/bootstrap/js/bootstrap.min.js", "static/cherry/drawio-demo.js", "static/mergely/editor/editor.js", "static/table-editor/dist/index.js", "views/blog/manage_edit.tpl", "lib/jieba/idf.utf8", "conf/lang/zh-cn.ini"} {
+	for _, file := range []string{"static/js/markdown.js", "static/editor.md/editormd.min.js", "static/bootstrap/js/bootstrap.min.js", "static/cherry/drawio-demo.js", "static/mergely/editor/editor.js", "static/table-editor/dist/index.js", "views/blog/manage_edit.tpl", "static/wangEditor/wangEditor.min.js", "views/account/login.tpl", "views/book/index.tpl", "views/setting/index.tpl", "lib/jieba/idf.utf8", "conf/lang/zh-cn.ini"} {
 		want, err := os.ReadFile(filepath.Join("..", "..", file))
 		check(t, err)
 		got, err := os.ReadFile(filepath.Join(dir, file))
@@ -66,6 +69,17 @@ func TestReleaseUpgrade(t *testing.T) {
 		if n != want {
 			t.Fatalf("%s: got %d, want %d", query, n, want)
 		}
+	}
+	// A complete v2.3.0 site must not require DDL for login or OAuth.
+	// An intermediate build may already have installed the optional schema.
+	var before, after int
+	count("sqlite_master WHERE name='md_auth2_flow'", 0)
+	count("pragma_table_info('md_members') WHERE name='session_migration'", 0)
+	check(t, db.QueryRow("PRAGMA schema_version").Scan(&before))
+	run("install", "")
+	check(t, db.QueryRow("PRAGMA schema_version").Scan(&after))
+	if before != after {
+		t.Fatal("unchanged site required schema writes")
 	}
 	// Simulate an existing database with dirty indexes, no snapshot and renamed admin.
 	execute("DELETE FROM md_migrations WHERE name='published-search'; ALTER TABLE md_documents DROP COLUMN published_markdown")
@@ -93,6 +107,8 @@ func TestReleaseUpgrade(t *testing.T) {
 	count("md_t_content_reverse_index WHERE word='visibleword'", 1)
 	count("md_documents WHERE markdown='secretword' AND published_markdown IS NULL", 1)
 	count("md_members WHERE account='keeper'", 1)
+	count("sqlite_master WHERE name='md_auth2_flow'", 0)
+	count("pragma_table_info('md_members') WHERE name='session_migration'", 0)
 	count("md_members WHERE account='admin'", 0)
 	count("md_options WHERE option_name='SITE_NAME' AND option_value='custom'", 1)
 	execute("CREATE TRIGGER migration_repeat BEFORE DELETE ON md_t_content_reverse_index BEGIN SELECT RAISE(ABORT,'repeated rebuild'); END")
@@ -102,6 +118,12 @@ func TestReleaseUpgrade(t *testing.T) {
 	run("reindex", "")
 	count("md_migrations WHERE name='published-search'", 1)
 
+	execute("ALTER TABLE md_members ADD COLUMN session_migration varchar(64); CREATE TABLE md_auth2_flow (flow_key varchar(64) PRIMARY KEY,expires bigint,payload text)")
+	execute("INSERT INTO md_auth2_flow VALUES(hex(randomblob(32)),1,'private'),(hex(randomblob(32)),4102444800,'pending'); CREATE TABLE other_auth2_flow AS SELECT * FROM md_auth2_flow")
+	run("install", "")
+	count("md_members WHERE account='keeper'", 1)
+	count("md_auth2_flow", 0)
+	count("other_auth2_flow", 2)
 	// A partial restore must not turn an existing site into a new installation.
 	execute("DELETE FROM md_members")
 	run("install", "成员表为空")

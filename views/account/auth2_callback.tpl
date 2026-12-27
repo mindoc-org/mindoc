@@ -36,9 +36,8 @@
     <script src="{{cdnjs "/static/jquery/1.12.4/jquery.min.js"}}"></script>
     <script type="text/javascript">
         window.bind_existed = {{ .bind_existed }};
-        window.user_info_json = {{ .user_info_json }};
         window.server_error_msg = "{{ .error_msg }}";
-        window.home_url = "{{ .BaseUrl }}";
+        window.home_url = "{{ .returnURL }}";
         window.account_bind = "{{urlfor "AccountController.Auth2BindAccount" ":app" .app}}";
         window.account_auto_create = "{{urlfor "AccountController.Auth2AutoAccount" ":app" .app}}";
     </script>
@@ -58,9 +57,9 @@
         </div>
     </div>
     <div class="clearfix"></div>
+    {{ .xsrfdata }}
     <script type="text/x-template" id="bind-existed-template">
         <div role="form" class="bind-existed-form">
-            {{ .xsrfdata }}
             <div class="form-group">
                 <div class="input-group">
                     <div class="input-group-addon">
@@ -117,9 +116,10 @@
                         url: window.account_bind,
                         type: 'POST',
                         beforeSend: function(request) {
-                            request.setRequestHeader("X-Xsrftoken", $('.bind-existed-form input[name="_xsrf"]').val());
+                            request.setRequestHeader("X-Xsrftoken", $('input[name="_xsrf"]').val());
                         },
                         data: {
+                            flow: "{{.flow}}",
                             account: $('#account').val(),
                             password: $('#password').val()
                         },
@@ -131,7 +131,7 @@
                                 window.location.href = window.home_url;
                             }
                             else {
-                                layer.msg(data.message, {icon: 5, time: 3500});
+                                layer.msg($("<span>").text(data.message).html(), {icon: 5, time: 3500});
                             }
                         },
                         error: function(data) {
@@ -147,30 +147,13 @@
                 }
             });
         }, function(index){
-            /*
-            // TODO: 依据Session[user_info]创建新账户
-            console.log("no");
-            var msg = '';
-            // msg = "<pre>" + JSON.stringify(window.location, null, 4) + "</pre>";
-            msg = "<pre>" + JSON.stringify(window.user_info_json, null, 4) + "</pre>";
-            // msg = "<pre>" + window.user_info_json + "</pre>";
-            layer.open({
-                title: "Degug-UserInfo",
-                type: 1,
-                skin: 'layui-layer-rim',
-                move: false,
-                area: 'auto',
-                offset: 'auto',
-                content: msg
-            });
-            */
             $.ajax({
                 url: window.account_auto_create,
-                type: 'GET',
+                type: 'POST',
                 beforeSend: function(request) {
-                    request.setRequestHeader("X-Xsrftoken", $('.bind-existed-form input[name="_xsrf"]').val());
+                    request.setRequestHeader("X-Xsrftoken", $('input[name="_xsrf"]').val());
                 },
-                data: {},
+                data: {flow: "{{.flow}}"},
                 dataType: 'json',
                 success: function(data) {
                     if(data.errcode == 0) {
@@ -179,7 +162,7 @@
                         window.location.href = window.home_url;
                     }
                     else {
-                        layer.msg(data.message, {icon: 5, time: 3500});
+                        layer.msg($("<span>").text(data.message).html(), {icon: 5, time: 3500});
                     }
                 },
                 error: function(data) {

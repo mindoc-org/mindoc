@@ -36,6 +36,7 @@ func GetMailConfig() *SmtpConf {
 	c := &SmtpConf{
 		EnableMail:   strings.EqualFold(enable_mail, "true"),
 		MailNumber:   mail_number,
+		MailExpired:  web.AppConfig.DefaultInt("mail_expired", 30),
 		SmtpUserName: user_name,
 		SmtpHost:     smtp_host,
 		SmtpPassword: password,

@@ -2,22 +2,19 @@ package routers
 
 import (
 	"encoding/json"
-	"net/url"
 	"regexp"
 
 	"github.com/beego/beego/v2/server/web"
 	"github.com/beego/beego/v2/server/web/context"
 
 	"github.com/mindoc-org/mindoc/conf"
+	"github.com/mindoc-org/mindoc/controllers"
 	"github.com/mindoc-org/mindoc/mcp"
-	"github.com/mindoc-org/mindoc/models"
 )
 
 func init() {
 	var FilterUser = func(ctx *context.Context) {
-		_, ok := ctx.Input.Session(conf.LoginSessionName).(models.Member)
-
-		if !ok {
+		if controllers.CurrentMember(ctx) == nil {
 			if ctx.Input.IsAjax() {
 				jsonData := make(map[string]interface{}, 3)
 
@@ -28,7 +25,7 @@ func init() {
 
 				ctx.ResponseWriter.Write(returnJSON)
 			} else {
-				ctx.Redirect(302, conf.URLFor("AccountController.Login")+"?url="+url.PathEscape(conf.BaseUrl+ctx.Request.URL.RequestURI()))
+				ctx.Redirect(302, controllers.LoginURL(ctx.Request))
 			}
 		}
 	}

@@ -762,6 +762,7 @@
             }
 
             var codeMirrorConfig = {
+                maxHighlightLength       : 4096,
                 mode                      : settings.mode,
                 theme                     : settings.editorTheme,
                 tabSize                   : settings.tabSize,

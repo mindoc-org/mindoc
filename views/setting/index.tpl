@@ -29,8 +29,10 @@
             <div class="page-left">
                 <ul class="menu">
                     <li class="active"><a href="{{urlfor "SettingController.Index"}}" class="item"><i class="fa fa-sitemap" aria-hidden="true"></i> {{i18n .Lang "uc.base_info"}}</a> </li>
-                    {{if ne .Member.AuthMethod "ldap"}}
+                    {{if .Member.CanChangePassword}}
                     <li><a href="{{urlfor "SettingController.Password"}}" class="item"><i class="fa fa-user" aria-hidden="true"></i> {{i18n .Lang "uc.change_pwd"}}</a> </li>
+                    {{else if .CanResetPassword}}
+                    <li><a href="{{urlfor "AccountController.FindPassword"}}" class="item">{{i18n .Lang "common.forgot_password"}}</a></li>
                     {{end}}
                 </ul>
             </div>

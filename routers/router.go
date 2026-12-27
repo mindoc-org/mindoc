@@ -126,8 +126,8 @@ func init() {
 	web.Router("/login", &controllers.AccountController{}, "*:Login")
 	web.Router("/auth2/redirect/:app", &controllers.AccountController{}, "*:Auth2Redirect")
 	web.Router("/auth2/callback/:app", &controllers.AccountController{}, "*:Auth2Callback")
-	web.Router("/auth2/account/bind/:app", &controllers.AccountController{}, "*:Auth2BindAccount")
-	web.Router("/auth2/account/auto/:app", &controllers.AccountController{}, "*:Auth2AutoAccount")
+	web.Router("/auth2/account/bind/:app", &controllers.AccountController{}, "post:Auth2BindAccount")
+	web.Router("/auth2/account/auto/:app", &controllers.AccountController{}, "post:Auth2AutoAccount")
 
 	//web.Router("/dingtalk_login", &controllers.AccountController{}, "*:DingTalkLogin")
 	//web.Router("/qrlogin/:app", &controllers.AccountController{}, "*:QRLogin")

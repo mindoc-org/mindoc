@@ -118,12 +118,12 @@ func (item *Itemsets) Delete(itemId int) (err error) {
 		logs.Error("开启事物失败 ->", err)
 		return err
 	}
-	_, err = o.QueryTable(item.TableNameWithPrefix()).Filter("item_id", itemId).Delete()
+	_, err = o.QueryTable(item).Filter("item_id", itemId).Delete()
 	if err != nil {
 		logs.Error("删除项目空间失败 -> item_id=", itemId, err)
 		o.Rollback()
 	}
-	_, err = o.Raw("update md_books set item_id=1 where item_id=?;", itemId).Exec()
+	_, err = o.Raw("update " + siteTable("books") + " set item_id=1 where item_id=?;", itemId).Exec()
 	if err != nil {
 		logs.Error("删除项目空间失败 -> item_id=", itemId, err)
 		o.Rollback()
@@ -222,12 +222,12 @@ func (item *Itemsets) FindItemsetsByItemKey(key string, pageIndex, pageSize, mem
 	//如果是登录用户
 	if memberId > 0 {
 		sql1 := `SELECT COUNT(*)
-FROM md_books AS book
-  LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
+FROM ` + siteTable("books") + ` AS book
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
   left join (select book_id,min(role_id) as role_id
              from (select book_id,role_id
-                   from md_team_relationship as mtr
-                     left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )
+                   from ` + siteTable("team_relationship") + ` as mtr
+                     left join ` + siteTable("team_member") + ` as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )
 as t group by book_id) as team on team.book_id = book.book_id
 WHERE book.item_id = ? AND (book.privately_owned = 0 or rel.role_id >= 0 or team.role_id >= 0)`
 
@@ -236,15 +236,15 @@ WHERE book.item_id = ? AND (book.privately_owned = 0 or rel.role_id >= 0 or team
 			logs.Error("查询项目空间时出错 ->", key, err)
 			return
 		}
-		sql2 := `SELECT book.*,rel1.*,mdmb.account AS create_name FROM md_books AS book
-			LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
+		sql2 := `SELECT book.*,rel1.*,mdmb.account AS create_name FROM ` + siteTable("books") + ` AS book
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
 			left join (select book_id,min(role_id) as role_id from (select book_id,role_id
-                   	from md_team_relationship as mtr
-					left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )
+                    from ` + siteTable("team_relationship") + ` as mtr
+					left join ` + siteTable("team_member") + ` as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )
 as t group by book_id) as team 
 					on team.book_id = book.book_id
-			LEFT JOIN md_relationship AS rel1 ON rel1.book_id = book.book_id AND rel1.role_id = 0
-			LEFT JOIN md_members AS mdmb ON rel1.member_id = mdmb.member_id
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel1 ON rel1.book_id = book.book_id AND rel1.role_id = 0
+			LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel1.member_id = mdmb.member_id
 			WHERE book.item_id = ? AND (book.privately_owned = 0 or rel.role_id >= 0 or team.role_id >= 0) 
 			ORDER BY order_index desc,book.book_id DESC limit ? offset ?`
 
@@ -253,7 +253,7 @@ as t group by book_id) as team
 		return
 
 	} else {
-		count, err1 := o.QueryTable(NewBook().TableNameWithPrefix()).Filter("privately_owned", 0).Filter("item_id", item.ItemId).Count()
+		count, err1 := o.QueryTable(NewBook()).Filter("privately_owned", 0).Filter("item_id", item.ItemId).Count()
 
 		if err1 != nil {
 			err = err1
@@ -261,9 +261,9 @@ as t group by book_id) as team
 		}
 		totalCount = int(count)
 
-		sql := `SELECT book.*,rel.*,mdmb.account AS create_name FROM md_books AS book
-			LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
-			LEFT JOIN md_members AS mdmb ON rel.member_id = mdmb.member_id
+		sql := `SELECT book.*,rel.*,mdmb.account AS create_name FROM ` + siteTable("books") + ` AS book
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
+			LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel.member_id = mdmb.member_id
 			WHERE book.item_id = ? AND book.privately_owned = 0 ORDER BY order_index desc,book.book_id DESC limit ? offset ?`
 
 		_, err = o.Raw(sql, item.ItemId, pageSize, offset).QueryRows(&books)

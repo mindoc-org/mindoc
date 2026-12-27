@@ -40,6 +40,7 @@
                             <label>{{i18n .Lang "uc.realname"}}</label>
                             <input type="text" name="real_name" class="form-control" value="{{.Model.RealName}}" placeholder="{{i18n .Lang "uc.realname"}}">
                         </div>
+                        {{if eq .Model.AuthMethod "local"}}
                         <div class="form-group">
                             <label>{{i18n .Lang "uc.password"}}</label>
                             <input type="password" class="form-control" name="password1" placeholder="{{i18n .Lang "uc.password"}}" maxlength="50">
@@ -49,6 +50,7 @@
                             <label>{{i18n .Lang "uc.confirm_pwd"}}</label>
                             <input type="password" class="form-control" name="password2" placeholder="{{i18n .Lang "uc.confirm_pwd"}}" maxlength="50">
                         </div>
+                        {{end}}
                         <div class="form-group">
                             <label>{{i18n .Lang "uc.email"}} <strong class="text-danger">*</strong></label>
                             <input type="email" class="form-control" name="email" placeholder="{{i18n .Lang "uc.email"}}" value="{{.Model.Email}}" maxlength="50">

@@ -2,7 +2,7 @@ package controllers
 
 import (
 	"context"
-	"encoding/json"
+	secureRand "crypto/rand"
 	"errors"
 	"github.com/mindoc-org/mindoc/cache"
 	"github.com/mindoc-org/mindoc/utils/auth2"
@@ -28,7 +28,6 @@ import (
 )
 
 const (
-	SessionUserInfoKey  = "session-user-info-key"
 	AccessTokenCacheKey = "access-token-cache-key"
 )
 
@@ -39,12 +38,59 @@ type AccountController struct {
 	BaseController
 }
 
-func (c *AccountController) referer() string {
-	u, _ := url.PathUnescape(c.GetString("url"))
-	if u == "" {
-		u = conf.URLFor("HomeController.Index")
+// LoginURL receives the internal request URI after proxy prefix stripping.
+func LoginURL(request *http.Request) string {
+	base, err := url.Parse(web.AppConfig.DefaultString("baseurl", ""))
+	prefix := ""
+	if err == nil {
+		prefix = strings.TrimRight(base.EscapedPath(), "/")
 	}
-	return u
+	return conf.URLForNotHost("AccountController.Login") + "?url=" + url.QueryEscape(prefix+request.URL.RequestURI())
+}
+
+// Never derive the recipient's reset destination from a request header.
+func resetSiteURL() string {
+	raw := web.AppConfig.DefaultString("baseurl", "")
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" ||
+		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	return strings.TrimRight(u.String(), "/")
+}
+
+// 只允许以单个斜杠开始的站内路径，排除反斜杠和控制字符。
+var localReturnPath = regexp.MustCompile(`^/([^/\\[:cntrl:]][^\\[:cntrl:]]*)?$`)
+
+func localReturnURL(raw, host string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Opaque != "" {
+		return ""
+	}
+	if u.Host != "" || u.Scheme != "" {
+		if (u.Scheme != "http" && u.Scheme != "https") || !strings.EqualFold(host, u.Host) {
+			return ""
+		}
+	}
+	if !localReturnPath.MatchString(u.Path) {
+		return ""
+	}
+	target := u.RequestURI()
+	if u.Fragment != "" {
+		target += "#" + u.EscapedFragment()
+	}
+	// 校验实际返回的编码路径，防止编码过的首斜杠变成相对地址。
+	if localReturnPath.MatchString(target) {
+		return target
+	}
+	return ""
+}
+
+func (c *AccountController) referer() string {
+	if target := localReturnURL(c.GetString("url"), c.Ctx.Request.Host); target != "" {
+		return target
+	}
+	return conf.URLForNotHost("HomeController.Index")
 }
 
 func (c *AccountController) IsInWorkWeixin() bool {
@@ -95,26 +141,9 @@ func (c *AccountController) Prepare() {
 func (c *AccountController) Login() {
 	c.TplName = "account/login.tpl"
 
-	if member, ok := c.GetSession(conf.LoginSessionName).(models.Member); ok && member.MemberId > 0 {
-		u := c.GetString("url")
-		if u == "" {
-			u = c.Ctx.Request.Header.Get("Referer")
-		}
-		if u == "" {
-			u = conf.URLFor("HomeController.Index")
-		}
-		c.Redirect(u, 302)
-	}
-	var remember CookieRemember
-	// 如果 Cookie 中存在登录信息
-	if cookie, ok := c.GetSecureCookie(conf.GetAppKey(), "login"); ok {
-		if err := utils.Decode(cookie, &remember); err == nil {
-			if member, err := models.NewMember().Find(remember.MemberId); err == nil {
-				c.SetMember(*member)
-				c.LoggedIn(false)
-				c.StopRun()
-			}
-		}
+	if c.isUserLoggedIn() {
+		c.Redirect(c.referer(), 302)
+		return
 	}
 
 	if c.Ctx.Input.IsPost() {
@@ -143,12 +172,8 @@ func (c *AccountController) Login() {
 			c.SetMember(*member)
 
 			if strings.EqualFold(isRemember, "yes") {
-				remember.MemberId = member.MemberId
-				remember.Account = member.Account
-				remember.Time = time.Now()
-				v, err := utils.Encode(remember)
-				if err == nil {
-					c.SetSecureCookie(conf.GetAppKey(), "login", v, time.Now().Add(time.Hour*24*30).Unix())
+				if err := c.rememberMember(member, 30*24*time.Hour); err != nil {
+					logs.Error("写入登录凭据失败: %v", err)
 				}
 			}
 
@@ -161,27 +186,15 @@ func (c *AccountController) Login() {
 	}
 
 	referer := c.referer()
-	u := c.GetString("url")
-	if u == "" {
-		u = referer
-		if u == "" {
-			u = conf.BaseUrl
-		}
-	} else {
-		var schemaRule = regexp.MustCompile(`^https?\:\/\/`)
-		if !schemaRule.MatchString(u) {
-			u = conf.BaseUrl + u
-		}
-	}
 	c.Data["url"] = referer
 
 	auth2Redirect := "AccountController.Auth2Redirect"
 	if can, _ := c.Data["CanLoginWorkWeixin"].(bool); can {
-		c.Data["workweixin_login_url"] = conf.URLFor(auth2Redirect, ":app", wecom.AppName, "url", url.PathEscape(u))
+		c.Data["workweixin_login_url"] = conf.URLFor(auth2Redirect, ":app", wecom.AppName, "url", url.QueryEscape(referer))
 	}
 
 	if can, _ := c.Data["CanLoginDingTalk"].(bool); can {
-		c.Data["dingtalk_login_url"] = conf.URLFor(auth2Redirect, ":app", dingtalk.AppName, "url", url.PathEscape(u))
+		c.Data["dingtalk_login_url"] = conf.URLFor(auth2Redirect, ":app", dingtalk.AppName, "url", url.QueryEscape(referer))
 
 	}
 	return
@@ -194,14 +207,13 @@ Auth2.0 第三方对接思路:
 	已绑定: 则读取用户信息，直接登录
 	未绑定: 则弹窗提示（需要敏感信息）
 		a) Auth2BindAccount: 绑定已有账户（用户名+密码）
-		b) Auth2AutoAccount: 自动创建账户，以第三方用户ID作为用户名，密码123456。
+		b) Auth2AutoAccount: 自动创建账户，以第三方用户ID作为用户名，不设置本地密码。
 							 用该方式创建的账户，无法使用账号密码登录，需要修改一次密码后才可以进行账号密码登录。
 */
 
-func (c *AccountController) getAuth2Client() (auth2.Client, error) {
+func (c *AccountController) configuredAuth2Client() (auth2.Client, error) {
 	app := c.Ctx.Input.Param(":app")
 	var client auth2.Client
-	tokenKey := AccessTokenCacheKey + "-" + app
 
 	switch app {
 	case wecom.AppName:
@@ -226,8 +238,17 @@ func (c *AccountController) getAuth2Client() (auth2.Client, error) {
 		return nil, errors.New("auth2.client.notsupported")
 	}
 
+	return client, nil
+}
+
+func (c *AccountController) getAuth2Client() (auth2.Client, error) {
+	client, err := c.configuredAuth2Client()
+	if err != nil {
+		return nil, err
+	}
+	tokenKey := AccessTokenCacheKey + "-" + c.Ctx.Input.Param(":app")
 	var tokenCache auth2.AccessTokenCache
-	err := cache.Get(tokenKey, &tokenCache)
+	err = cache.Get(tokenKey, &tokenCache)
 	if err != nil {
 		logs.Info("AccessToken从缓存读取失败")
 		token, err := client.GetAccessToken(context.Background())
@@ -262,8 +283,6 @@ func (c *AccountController) parseAuth2CallbackParam() (code, state string) {
 		state = c.GetString("state")
 	}
 
-	logs.Debug("code: ", code)
-	logs.Debug("state: ", state)
 	return
 }
 
@@ -281,7 +300,7 @@ func (c *AccountController) getAuth2Account() (models.Auth2Account, error) {
 
 // Auth2Redirect 第三方auth2.0登录: 钉钉、企业微信
 func (c *AccountController) Auth2Redirect() {
-	client, err := c.getAuth2Client()
+	client, err := c.configuredAuth2Client()
 	if err != nil {
 		c.DelSession(conf.LoginSessionName)
 		c.SetMember(models.Member{})
@@ -297,152 +316,94 @@ func (c *AccountController) Auth2Redirect() {
 		isAppBrowser = c.IsInWorkWeixin()
 	}
 
-	var callback string
-	u := c.GetString("url")
-	if u == "" {
-		u = c.referer()
-		callback = conf.URLFor("AccountController.Auth2Callback", ":app", app)
+	state, err := models.NewAuth2Flow(app, c.auth2SessionID(), nil)
+	if err != nil {
+		c.Abort("500")
+		return
 	}
-	if u != "" {
-		var schemaRule = regexp.MustCompile(`^https?\:\/\/`)
-		if !schemaRule.MatchString(u) {
-			u = strings.TrimRight(conf.BaseUrl, "/") + strings.TrimLeft(u, "/")
-		}
-		callback = conf.URLFor("AccountController.Auth2Callback", ":app", app, "url", url.PathEscape(u))
-	}
-
-	logs.Debug("callback: ", callback) // debug
-	c.Redirect(client.BuildURL(callback, isAppBrowser), http.StatusFound)
+	callback := c.BaseUrl() + web.URLFor("AccountController.Auth2Callback", ":app", app, "url", url.QueryEscape(c.referer()))
+	c.Redirect(client.BuildURL(callback, state, isAppBrowser), http.StatusFound)
 }
 
 // Auth2Callback 第三方auth2.0回调
 func (c *AccountController) Auth2Callback() {
+	app := c.Ctx.Input.Param(":app")
+	code, state := c.parseAuth2CallbackParam()
+	if code == "" || state == "" || models.ConsumeAuth2State(app, c.auth2SessionID(), state) != nil {
+		c.Abort("403")
+		return
+	}
+	if c.isUserLoggedIn() {
+		c.Redirect(c.referer(), 302)
+		return
+	}
 	client, err := c.getAuth2Client()
 	if err != nil {
-		c.DelSession(conf.LoginSessionName)
-		c.SetMember(models.Member{})
-		c.SetSecureCookie(conf.GetAppKey(), "login", "", -3600)
-		c.StopRun()
-		logs.Error(err)
+		c.Abort("403")
 		return
 	}
-
-	if member, ok := c.GetSession(conf.LoginSessionName).(models.Member); ok && member.MemberId > 0 {
-		u := c.GetString("url")
-		if u == "" {
-			u = c.Ctx.Request.Header.Get("Referer")
-		}
-		if u == "" {
-			u = conf.URLFor("HomeController.Index")
-		}
-		member, err := models.NewMember().Find(member.MemberId)
-		if err != nil {
-			c.DelSession(conf.LoginSessionName)
-			c.SetMember(models.Member{})
-			c.SetSecureCookie(conf.GetAppKey(), "login", "", -3600)
-		} else {
-			c.SetMember(*member)
-		}
-		c.Redirect(u, 302)
-	}
-
-	var remember CookieRemember
-	// 如果 Cookie 中存在登录信息
-	if cookie, ok := c.GetSecureCookie(conf.GetAppKey(), "login"); ok {
-		if err := utils.Decode(cookie, &remember); err == nil {
-			if member, err := models.NewMember().Find(remember.MemberId); err == nil {
-				c.SetMember(*member)
-				c.LoggedIn(false)
-				c.StopRun()
-			}
-		}
-	}
-
 	c.TplName = "account/auth2_callback.tpl"
-	bindExisted := "false"
-	errMsg := ""
-	userInfoJson := "{}"
-	defer func() {
-		c.Data["bind_existed"] = template.JS(bindExisted)
-		logs.Debug("bind_existed: ", bindExisted)
-		c.Data["error_msg"] = template.JS(errMsg)
-		c.Data["user_info_json"] = template.JS(userInfoJson)
-		c.Data["app"] = template.JS(c.Ctx.Input.Param(":app"))
-	}()
-
-	// 请求参数获取
-	code, state := c.parseAuth2CallbackParam()
-	if err := client.ValidateCallback(state); err != nil {
-		c.DelSession(conf.LoginSessionName)
-		c.SetMember(models.Member{})
-		c.SetSecureCookie(conf.GetAppKey(), "login", "", -3600)
-		errMsg = err.Error()
-		logs.Error(err)
+	c.Data["bind_existed"] = false
+	c.Data["error_msg"] = ""
+	c.Data["app"] = app
+	c.Data["returnURL"] = c.referer()
+	userInfo, err := client.GetUserInfo(c.Ctx.Request.Context(), code)
+	if err != nil || userInfo.UserId == "" {
+		c.Data["error_msg"] = "获取第三方账号信息失败"
 		return
 	}
-
-	userInfo, err := client.GetUserInfo(context.Background(), code)
-	if err != nil {
-		c.DelSession(conf.LoginSessionName)
-		c.SetMember(models.Member{})
-		c.SetSecureCookie(conf.GetAppKey(), "login", "", -3600)
-		errMsg = err.Error()
-		logs.Error(err)
-		return
-	}
-
 	account, err := c.getAuth2Account()
 	if err != nil {
-		logs.Error("获取Auth2用户失败 ->", err)
-		c.JsonResult(500, "不支持的第三方用户", nil)
+		c.Abort("403")
 		return
 	}
-
 	member, err := account.ExistedMember(userInfo.UserId)
-	if err != nil {
-		if err == orm.ErrNoRows {
-			if userInfo.Mobile == "" {
-				errMsg = "请到应用浏览器中登录，并授权获取敏感信息。"
-			} else {
-				jsonInfo, _ := json.Marshal(userInfo)
-				userInfoJson = string(jsonInfo)
-				errMsg = ""
-				c.SetSession(SessionUserInfoKey, userInfo)
-			}
-		} else {
-			logs.Error("Error: ", err)
-			errMsg = "登录错误: " + err.Error()
+	if err == orm.ErrNoRows {
+		if userInfo.Mobile == "" {
+			c.Data["error_msg"] = "请在应用内登录并授权获取手机号"
+			return
 		}
+		flow, err := models.NewAuth2Flow(app, c.auth2SessionID(), &userInfo)
+		if err != nil {
+			c.Data["error_msg"] = "无法保存登录信息"
+			return
+		}
+		c.Data["flow"] = flow
 		return
 	}
-
-	bindExisted = "true"
-	errMsg = ""
+	if err != nil {
+		c.Data["error_msg"] = "该账号无法登录，请联系管理员"
+		return
+	}
 
 	member.LastLoginTime = time.Now()
 	_ = member.Update("last_login_time")
 
 	c.SetMember(*member)
-	remember.MemberId = member.MemberId
-	remember.Account = member.Account
-	remember.Time = time.Now()
-	v, err := utils.Encode(remember)
-	if err == nil {
-		c.SetSecureCookie(conf.GetAppKey(), "login", v, time.Now().Add(time.Hour*24*30*5).Unix())
+	if err := c.rememberMember(member, 150*24*time.Hour); err != nil {
+		logs.Error("写入登录凭据失败: %v", err)
 	}
-	u := c.GetString("url")
-	if u == "" {
-		u = conf.URLFor("HomeController.Index")
-	}
-	c.Redirect(u, 302)
+	c.Redirect(c.referer(), 302)
+}
 
+func (c *AccountController) auth2SessionID() string {
+	if store := c.StartSession(); store != nil {
+		return store.SessionID(c.Ctx.Request.Context())
+	}
+	return ""
+}
+
+func (c *AccountController) pendingBinding() (*models.Auth2Flow, auth2.UserInfo, error) {
+	if _, err := c.configuredAuth2Client(); err != nil {
+		return nil, auth2.UserInfo{}, err
+	}
+	return models.PendingAuth2Binding(c.Ctx.Input.Param(":app"), c.auth2SessionID(), c.Ctx.Request.PostFormValue("flow"))
 }
 
 // Auth2BindAccount 第三方auth2.0绑定已有账号
 func (c *AccountController) Auth2BindAccount() {
-	userInfo, ok := c.GetSession(SessionUserInfoKey).(auth2.UserInfo)
-	if !ok || len(userInfo.UserId) <= 0 {
-		c.DelSession(SessionUserInfoKey)
+	flow, userInfo, err := c.pendingBinding()
+	if err != nil {
 		c.JsonResult(400, "请求错误, 请从首页重新登录")
 		return
 	}
@@ -476,10 +437,15 @@ func (c *AccountController) Auth2BindAccount() {
 		c.JsonResult(500, "开启事务时出错: ", err.Error())
 		return
 	}
-	if err := bindAccount.AddBind(ormer, userInfo, member); err != nil {
+	if err := flow.ConsumeForMember(o, member); err != nil {
+		o.Rollback()
+		c.JsonResult(400, "请求错误, 请从首页重新登录")
+		return
+	}
+	if err := bindAccount.AddBind(o, userInfo, member); err != nil {
 		logs.Error(err)
 		o.Rollback()
-		c.JsonResult(500, "绑定失败，数据库错误: "+err.Error())
+		c.JsonResult(500, "绑定失败，请确认账号未绑定其他用户")
 		return
 	}
 
@@ -492,7 +458,7 @@ func (c *AccountController) Auth2BindAccount() {
 	}
 	//member.Email = user_info.Email
 	//member.Phone = user_info.Mobile
-	if _, err := ormer.Update(member, "last_login_time", "real_name", "avatar", "email", "phone"); err != nil {
+	if _, err := o.Update(member, "last_login_time", "real_name", "avatar", "email", "phone"); err != nil {
 		o.Rollback()
 		logs.Error("保存用户信息失败=>", err)
 		c.JsonResult(500, "绑定失败，现有账户信息更新失败: "+err.Error())
@@ -506,36 +472,23 @@ func (c *AccountController) Auth2BindAccount() {
 		return
 	}
 
-	c.DelSession(SessionUserInfoKey)
 	c.SetMember(*member)
 
-	var remember CookieRemember
-	remember.MemberId = member.MemberId
-	remember.Account = member.Account
-	remember.Time = time.Now()
-	v, err := utils.Encode(remember)
-	if err != nil {
+	if err := c.rememberMember(member, 150*24*time.Hour); err != nil {
 		c.JsonResult(500, "绑定成功, 但自动登录失败, 请返回首页重新登录", nil)
 		return
 	}
-
-	c.SetSecureCookie(conf.GetAppKey(), "login", v, time.Now().Add(time.Hour*24*30*5).Unix())
 	c.JsonResult(0, "绑定成功", nil)
 }
 
 // Auth2AutoAccount auth2.0自动创建账号
 func (c *AccountController) Auth2AutoAccount() {
-	app := c.Ctx.Input.Param(":app")
-	logs.Debug("app: ", app)
-
-	userInfo, ok := c.GetSession(SessionUserInfoKey).(auth2.UserInfo)
-	if !ok || len(userInfo.UserId) <= 0 {
-		c.DelSession(SessionUserInfoKey)
+	flow, userInfo, err := c.pendingBinding()
+	if err != nil {
 		c.JsonResult(400, "请求错误, 请从首页重新登录")
 		return
 	}
 
-	c.DelSession(SessionUserInfoKey)
 	member := models.NewMember()
 
 	if _, err := member.FindByAccount(userInfo.UserId); err == nil && member.MemberId > 0 {
@@ -551,19 +504,11 @@ func (c *AccountController) Auth2AutoAccount() {
 		return
 	}
 
+	defer o.RollbackUnlessCommit()
 	member.Account = userInfo.UserId
 	member.RealName = userInfo.Name
-	member.Password = "123456" // 强制设置默认密码，需修改一次密码后，才可以进行账号密码登录
-	hash, err := utils.PasswordHash(member.Password)
-
-	if err != nil {
-		logs.Error("加密用户密码失败 =>", err)
-		c.JsonResult(500, "加密用户密码失败"+err.Error())
-		return
-	}
-
-	member.Password = hash
-
+	// No shared default password. Local access requires a verified reset.
+	member.AuthMethod = conf.AuthMethodLocal
 	member.Role = conf.MemberGeneralRole
 	member.Avatar = userInfo.Avatar
 	if len(member.Avatar) < 1 {
@@ -573,12 +518,17 @@ func (c *AccountController) Auth2AutoAccount() {
 	member.Email = userInfo.Mail
 	member.Phone = userInfo.Mobile
 	member.Status = 0
-	if _, err = ormer.Insert(member); err != nil {
+	if _, err = o.Insert(member); err != nil {
 		o.Rollback()
-		c.JsonResult(500, "注册失败，数据库错误: "+err.Error())
+		c.JsonResult(500, "注册失败，请检查账号是否已绑定")
 		return
 	}
 
+	if err := flow.Consume(o); err != nil {
+		o.Rollback()
+		c.JsonResult(400, "请求错误, 请从首页重新登录")
+		return
+	}
 	account, err := c.getAuth2Account()
 	if err != nil {
 		logs.Error("获取Auth2用户失败 ->", err)
@@ -587,10 +537,10 @@ func (c *AccountController) Auth2AutoAccount() {
 	}
 
 	member.CreateAt = 0
-	if err := account.AddBind(ormer, userInfo, member); err != nil {
+	if err := account.AddBind(o, userInfo, member); err != nil {
 		logs.Error(err)
 		o.Rollback()
-		c.JsonResult(500, "注册失败，数据库错误: "+err.Error())
+		c.JsonResult(500, "注册失败，请检查账号是否已绑定")
 		return
 	}
 
@@ -605,17 +555,10 @@ func (c *AccountController) Auth2AutoAccount() {
 
 	c.SetMember(*member)
 
-	var remember CookieRemember
-	remember.MemberId = member.MemberId
-	remember.Account = member.Account
-	remember.Time = time.Now()
-	v, err := utils.Encode(remember)
-	if err != nil {
+	if err := c.rememberMember(member, 150*24*time.Hour); err != nil {
 		c.JsonResult(500, "绑定成功, 但自动登录失败, 请返回首页重新登录", nil)
 		return
 	}
-
-	c.SetSecureCookie(conf.GetAppKey(), "login", v, time.Now().Add(time.Hour*24*30*5).Unix())
 	c.JsonResult(0, "绑定成功", nil)
 }
 
@@ -1154,7 +1097,7 @@ func (c *AccountController) Register() {
 	c.TplName = "account/register.tpl"
 
 	//如果用户登录了，则跳转到网站首页
-	if member, ok := c.GetSession(conf.LoginSessionName).(models.Member); ok && member.MemberId > 0 {
+	if c.isUserLoggedIn() {
 		c.Redirect(conf.URLFor("HomeController.Index"), 302)
 	}
 	// 如果没有开启用户注册
@@ -1172,7 +1115,7 @@ func (c *AccountController) Register() {
 		if ok, err := regexp.MatchString(conf.RegexpAccount, account); account == "" || !ok || err != nil {
 			c.JsonResult(6001, i18n.Tr(c.Lang, "message.username_invalid_format"))
 		}
-		if l := strings.Count(password1, ""); password1 == "" || l > 50 || l < 6 {
+		if l := len([]rune(password1)); password1 == "" || l > 50 || l < 6 {
 			c.JsonResult(6002, i18n.Tr(c.Lang, "message.password_length_invalid"))
 		}
 		if password1 != password2 {
@@ -1232,6 +1175,12 @@ func (c *AccountController) FindPassword() {
 			c.JsonResult(6004, i18n.Tr(c.Lang, "message.mail_service_not_enable"))
 			return
 		}
+		site := resetSiteURL()
+		if site == "" {
+			logs.Error("发送重置邮件需要在 baseurl 中配置完整站点地址")
+			c.JsonResult(6008, i18n.Tr(c.Lang, "message.reset_site_required"))
+			return
+		}
 		if err := m.AddSender(mailConf.FormUserName, mailConf.SmtpUserName); err != nil {
 			logs.Error("SMTP 发件人配置无效，请检查 form_user_name 和 smtp_user_name")
 			c.JsonResult(6008, i18n.Tr(c.Lang, "message.failed_send_mail"))
@@ -1253,7 +1202,7 @@ func (c *AccountController) FindPassword() {
 		if member == nil || member.Status != 0 {
 			c.JsonResult(6007, i18n.Tr(c.Lang, "message.account_disable"))
 		}
-		if member == nil || member.AuthMethod == conf.AuthMethodLDAP {
+		if member == nil || member.AuthMethod != conf.AuthMethodLocal {
 			c.JsonResult(6011, i18n.Tr(c.Lang, "message.account_not_support_retrieval"))
 		}
 
@@ -1264,36 +1213,27 @@ func (c *AccountController) FindPassword() {
 			return
 		}
 
-		count, err := models.NewMemberToken().FindSendCount(email, time.Now().Add(-1*time.Hour), time.Now())
-
-		if err != nil {
-			logs.Error(err)
-			c.JsonResult(6008, i18n.Tr(c.Lang, "message.failed_send_mail"))
-		}
-		if count > mailConf.MailNumber {
-			c.JsonResult(6008, i18n.Tr(c.Lang, "message.sent_too_many_times"))
-		}
-
-		memberToken := models.NewMemberToken()
-
-		memberToken.Token = string(utils.Krand(32, utils.KC_RAND_KIND_ALL))
-		memberToken.Email = email
-		memberToken.MemberId = member.MemberId
-		memberToken.IsValid = false
-		if _, err := memberToken.InsertOrUpdate(); err != nil {
-			c.JsonResult(6009, i18n.Tr(c.Lang, "message.failed_send_mail"))
-		}
-
+		memberToken := &models.MemberToken{MemberId: member.MemberId, Email: email, Token: secureRand.Text()}
+		params := url.Values{"token": {memberToken.Token}, "mail": {email}}
 		data := map[string]interface{}{
 			"SITE_NAME": c.Option["SITE_NAME"],
-			"url":       conf.URLFor("AccountController.FindPassword", "token", memberToken.Token, "mail", email),
-			"BaseUrl":   c.BaseUrl(),
+			"url":       site + web.URLFor("AccountController.FindPassword") + "?" + params.Encode(),
+			"BaseUrl":   site,
 		}
 
 		body, err := c.ExecuteViewPathTemplate("account/mail_template.tpl", data)
 		if err != nil {
 			logs.Error(err)
 			c.JsonResult(6003, i18n.Tr(c.Lang, "message.failed_send_mail"))
+		}
+
+		if err := memberToken.IssueReset(mailConf.MailNumber); err != nil {
+			if errors.Is(err, models.ErrResetLimit) {
+				c.JsonResult(6008, i18n.Tr(c.Lang, "message.sent_too_many_times"))
+			}
+			logs.Error("申请重置密码失败: %v", err)
+			c.JsonResult(6009, i18n.Tr(c.Lang, "message.failed_send_mail"))
+			return
 		}
 
 		go func() {
@@ -1331,9 +1271,7 @@ func (c *AccountController) FindPassword() {
 			c.TplName = "errors/error.tpl"
 			return
 		}
-		subTime := time.Until(memberToken.SendTime)
-
-		if !strings.EqualFold(memberToken.Email, email) || subTime.Minutes() > float64(mailConf.MailExpired) || !memberToken.ValidTime.IsZero() {
+		if !memberToken.CanReset(token, email, mailConf.MailExpired, time.Now()) {
 			c.Data["ErrorMessage"] = i18n.Tr(c.Lang, "message.captcha_expired")
 			c.TplName = "errors/error.tpl"
 			return
@@ -1356,7 +1294,7 @@ func (c *AccountController) ValidEmail() {
 	if password1 == "" {
 		c.JsonResult(6001, i18n.Tr(c.Lang, "message.password_empty"))
 	}
-	if l := strings.Count(password1, ""); l < 6 || l > 50 {
+	if l := len([]rune(password1)); l < 6 || l > 50 {
 		c.JsonResult(6001, i18n.Tr(c.Lang, "message.password_length_invalid"))
 	}
 	if password2 == "" {
@@ -1379,16 +1317,9 @@ func (c *AccountController) ValidEmail() {
 		logs.Error(err)
 		c.JsonResult(6007, i18n.Tr(c.Lang, "message.mail_expired"))
 	}
-	subTime := time.Until(memberToken.SendTime)
-
-	if !strings.EqualFold(memberToken.Email, email) || subTime.Minutes() > float64(mailConf.MailExpired) || !memberToken.ValidTime.IsZero() {
+	if !memberToken.CanReset(token, email, mailConf.MailExpired, time.Now()) {
 
 		c.JsonResult(6008, i18n.Tr(c.Lang, "message.captcha_expired"))
-	}
-	member, err := models.NewMember().Find(memberToken.MemberId)
-	if err != nil {
-		logs.Error(err)
-		c.JsonResult(6005, i18n.Tr(c.Lang, "message.user_not_existed"))
 	}
 	hash, err := utils.PasswordHash(password1)
 	if err != nil {
@@ -1396,13 +1327,11 @@ func (c *AccountController) ValidEmail() {
 		c.JsonResult(6006, i18n.Tr(c.Lang, "message.failed_save_password"))
 	}
 
-	member.Password = hash
-
-	err = member.Update("password")
-	memberToken.ValidTime = time.Now()
-	memberToken.IsValid = true
-	memberToken.InsertOrUpdate()
-
+	err = memberToken.ResetPassword(hash, mailConf.MailExpired)
+	if errors.Is(err, models.ErrResetExpired) {
+		c.JsonResult(6008, i18n.Tr(c.Lang, "message.captcha_expired"))
+		return
+	}
 	if err != nil {
 		logs.Error(err)
 		c.JsonResult(6006, i18n.Tr(c.Lang, "message.failed_save_password"))
@@ -1415,7 +1344,7 @@ func (c *AccountController) Logout() {
 	c.SetMember(models.Member{})
 	c.SetSecureCookie(conf.GetAppKey(), "login", "", -3600)
 	u := c.Ctx.Request.Header.Get("Referer")
-	c.Redirect(conf.URLFor("AccountController.Login", "url", u), 302)
+	c.Redirect(conf.URLFor("AccountController.Login", "url", url.QueryEscape(u)), 302)
 }
 
 // 验证码

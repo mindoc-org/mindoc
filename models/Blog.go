@@ -92,7 +92,7 @@ func NewBlog() *Blog {
 func (b *Blog) Find(blogId int) (*Blog, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(b.TableNameWithPrefix()).Filter("blog_id", blogId).One(b)
+	err := o.QueryTable(b).Filter("blog_id", blogId).One(b)
 	if err != nil {
 		logs.Error("查询文章时失败 -> ", err)
 		return nil, err
@@ -105,20 +105,26 @@ func (b *Blog) Find(blogId int) (*Blog, error) {
 func (b *Blog) FindFromCache(blogId int) (blog *Blog, err error) {
 	key := fmt.Sprintf("blog-id-%d", blogId)
 	var temp Blog
-	err = cache.Get(key, &temp)
-	if err == nil {
-		b = &temp
-		b.Link()
-		logs.Debug("从缓存读取文章成功 ->", key)
-		return b, nil
-	} else {
-		logs.Error("读取缓存失败 ->", err)
+	if cache.Get(key, &temp) == nil && temp.BlogId == blogId {
+		// A cache can be reattached after a withdrawal, or filled by a reader
+		// that started before deletion. Never authorize from cached metadata.
+		var live Blog
+		err = orm.NewOrm().QueryTable(&live).Filter("blog_id", blogId).
+			One(&live, "version", "blog_status", "password", "member_id", "blog_type", "document_id")
+		if err != nil {
+			return nil, err
+		}
+		if temp.Version == live.Version && temp.BlogType == live.BlogType && temp.DocumentId == live.DocumentId {
+			temp.MemberId, temp.BlogStatus, temp.Password = live.MemberId, live.BlogStatus, live.Password
+			return temp.Link()
+		}
 	}
 
 	blog, err = b.Find(blogId)
 	if err == nil {
-		//默认一个小时
-		if err := cache.Put(key, blog, time.Hour*1); err != nil {
+		public := *blog
+		public.BlogContent, public.Password = "", ""
+		if err := cache.Put(key, public, time.Hour); err != nil {
 			logs.Error("将文章存入缓存失败 ->", err)
 		}
 	}
@@ -129,7 +135,7 @@ func (b *Blog) FindFromCache(blogId int) (blog *Blog, err error) {
 func (b *Blog) FindByIdAndMemberId(blogId, memberId int) (*Blog, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(b.TableNameWithPrefix()).Filter("blog_id", blogId).Filter("member_id", memberId).One(b)
+	err := o.QueryTable(b).Filter("blog_id", blogId).Filter("member_id", memberId).One(b)
 	if err != nil {
 		logs.Error("查询文章时失败 -> ", err)
 		return nil, err
@@ -142,7 +148,7 @@ func (b *Blog) FindByIdAndMemberId(blogId, memberId int) (*Blog, error) {
 func (b *Blog) FindByIdentify(identify string) (*Blog, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(b.TableNameWithPrefix()).Filter("blog_identify", identify).One(b)
+	err := o.QueryTable(b).Filter("blog_identify", identify).One(b)
 	if err != nil {
 		logs.Error("查询文章时失败 -> ", err)
 		return nil, err
@@ -154,20 +160,19 @@ func (b *Blog) FindByIdentify(identify string) (*Blog, error) {
 func (b *Blog) Link() (*Blog, error) {
 	o := orm.NewOrm()
 	//如果是链接文章，则需要从链接的项目中查找文章内容
-	if b.BlogType == 1 && b.DocumentId > 0 {
+	if b.BlogType == 1 {
+		b.BlogContent, b.BlogRelease, b.BookId = "", "", 0
 		doc := NewDocument()
-		if err := o.QueryTable(doc.TableNameWithPrefix()).Filter("document_id", b.DocumentId).One(doc, "release", "markdown", "identify", "book_id", "version"); err != nil {
-			b.BlogRelease, b.BlogContent = "", ""
+		if err := o.QueryTable(doc).Filter("document_id", b.DocumentId).One(doc, "release", "identify", "book_id", "version"); err != nil {
+			b.MissingDocument = true
 			logs.Error("查询文章链接对象时出错 -> ", err)
 		} else {
 			b.DocumentVersion = doc.Version
 			b.DocumentIdentify = doc.Identify
 			b.BlogRelease = linkedBlogRelease(doc.Release)
-
-			//目前仅支持markdown文档进行链接
-			b.BlogContent = doc.Markdown
 			book := NewBook()
-			if err := o.QueryTable(book.TableNameWithPrefix()).Filter("book_id", doc.BookId).One(book, "identify"); err != nil {
+			if err := o.QueryTable(book).Filter("book_id", doc.BookId).One(book, "identify"); err != nil {
+				b.MissingDocument = true
 				logs.Error("查询关联文档的项目时出错 ->", err)
 			} else {
 				b.BookIdentify = book.Identify
@@ -178,7 +183,7 @@ func (b *Blog) Link() (*Blog, error) {
 
 	if b.ModifyAt > 0 {
 		member := NewMember()
-		if err := o.QueryTable(member.TableNameWithPrefix()).Filter("member_id", b.ModifyAt).One(member, "real_name", "account"); err == nil {
+		if err := o.QueryTable(member).Filter("member_id", b.ModifyAt).One(member, "real_name", "account"); err == nil {
 			if member.RealName != "" {
 				b.ModifyRealName = member.RealName
 			} else {
@@ -188,7 +193,7 @@ func (b *Blog) Link() (*Blog, error) {
 	}
 	if b.MemberId > 0 {
 		member := NewMember()
-		if err := o.QueryTable(member.TableNameWithPrefix()).Filter("member_id", b.MemberId).One(member, "real_name", "account", "avatar"); err == nil {
+		if err := o.QueryTable(member).Filter("member_id", b.MemberId).One(member, "real_name", "account", "avatar"); err == nil {
 			if member.RealName != "" {
 				b.CreateName = member.RealName
 			} else {
@@ -205,7 +210,7 @@ func (b *Blog) Link() (*Blog, error) {
 func (b *Blog) IsExist(identify string) bool {
 	o := orm.NewOrm()
 
-	return o.QueryTable(b.TableNameWithPrefix()).Filter("blog_identify", identify).Exist()
+	return o.QueryTable(b).Filter("blog_identify", identify).Exist()
 }
 
 // 关联文章不公开来源项目的作者和编辑记录。无法安全分离页脚时仅保留标题。
@@ -264,10 +269,10 @@ func (b *Blog) SaveSettings(detach bool) error {
 
 	if b.OrderIndex <= 0 {
 		blog := NewBlog()
-		if err := o.QueryTable(blog.TableNameWithPrefix()).OrderBy("-blog_id").Limit(1).One(blog, "blog_id"); err == nil {
+		if err := o.QueryTable(blog).OrderBy("-blog_id").Limit(1).One(blog, "blog_id"); err == nil {
 			b.OrderIndex = blog.BlogId + 1
 		} else {
-			c, _ := o.QueryTable(b.TableNameWithPrefix()).Count()
+			c, _ := o.QueryTable(b).Count()
 			b.OrderIndex = int(c) + 1
 		}
 	}
@@ -372,10 +377,10 @@ func processBlogHTML(raw string) (string, error) {
 		return "", err
 	}
 	// 保留已有外链文章的完整 HTML 输出，其他文章继续使用正文片段。
-	if conf.BaseUrl != "" {
+	if base := conf.SiteURL(); base != "" {
 		external := content.Find("a").FilterFunction(func(_ int, link *goquery.Selection) bool {
 			href, _ := link.Attr("href")
-			return (strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://")) && !strings.HasPrefix(href, conf.BaseUrl)
+			return (strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://")) && !strings.HasPrefix(href, base)
 		})
 		if external.Length() > 0 {
 			return content.Html()
@@ -391,7 +396,7 @@ func (b *Blog) FindToPager(pageIndex, pageSize int, memberId int, status string)
 
 	offset := (pageIndex - 1) * pageSize
 
-	query := o.QueryTable(b.TableNameWithPrefix())
+	query := o.QueryTable(b)
 
 	if memberId > 0 {
 		query = query.Filter("member_id", memberId)
@@ -440,7 +445,7 @@ func (b *Blog) Delete(blogId int) error {
 	index := NewContentReverseIndex()
 	_ = index.DeleteByContentTypeAndContentId(2, blogId)
 
-	_, err := o.QueryTable(b.TableNameWithPrefix()).Filter("blog_id", blogId).Delete()
+	_, err := o.QueryTable(b).Filter("blog_id", blogId).Delete()
 	if err != nil {
 		logs.Error("删除文章失败 ->", err)
 	}
@@ -456,12 +461,12 @@ func (b *Blog) QueryNext(blogId int) (*Blog, error) {
 	o := orm.NewOrm()
 	blog := NewBlog()
 
-	if err := o.QueryTable(b.TableNameWithPrefix()).Filter("blog_id", blogId).One(blog, "order_index"); err != nil {
+	if err := o.QueryTable(b).Filter("blog_id", blogId).One(blog, "order_index"); err != nil {
 		logs.Error("查询文章时出错 ->", err)
 		return b, err
 	}
 
-	err := listedBlogs(o.QueryTable(b.TableNameWithPrefix())).Filter("order_index__gte", blog.OrderIndex).Filter("blog_id__gt", blogId).OrderBy("order_index", "blog_id").One(blog)
+	err := listedBlogs(o.QueryTable(b)).Filter("order_index__gte", blog.OrderIndex).Filter("blog_id__gt", blogId).OrderBy("order_index", "blog_id").One(blog)
 
 	if err != nil && err != orm.ErrNoRows {
 		logs.Error("查询文章时出错 ->", err)
@@ -474,12 +479,12 @@ func (b *Blog) QueryPrevious(blogId int) (*Blog, error) {
 	o := orm.NewOrm()
 	blog := NewBlog()
 
-	if err := o.QueryTable(b.TableNameWithPrefix()).Filter("blog_id", blogId).One(blog, "order_index"); err != nil {
+	if err := o.QueryTable(b).Filter("blog_id", blogId).One(blog, "order_index"); err != nil {
 		logs.Error("查询文章时出错 ->", err)
 		return b, err
 	}
 
-	err := listedBlogs(o.QueryTable(b.TableNameWithPrefix())).Filter("order_index__lte", blog.OrderIndex).Filter("blog_id__lt", blogId).OrderBy("-order_index", "-blog_id").One(blog)
+	err := listedBlogs(o.QueryTable(b)).Filter("order_index__lte", blog.OrderIndex).Filter("blog_id__lt", blogId).OrderBy("-order_index", "-blog_id").One(blog)
 
 	if err != nil && err != orm.ErrNoRows {
 		logs.Error("查询文章时出错 ->", err)
@@ -487,25 +492,27 @@ func (b *Blog) QueryPrevious(blogId int) (*Blog, error) {
 	return blog, err
 }
 
-// 关联文章附件
-func (b *Blog) LinkAttach() (err error) {
-
-	o := orm.NewOrm()
-
-	var attachList []*Attachment
-	//当不是关联文章时，用文章ID去查询附件
-	if b.BlogType != 1 || b.DocumentId <= 0 {
-		_, err = o.QueryTable(NewAttachment().TableNameWithPrefix()).Filter("document_id", b.BlogId).Filter("book_id", 0).All(&attachList)
-		if err != nil && err != orm.ErrNoRows {
-			logs.Error("查询文章附件时出错 ->", err)
+// 普通文章与项目文档共用附件表，两个 ID 必须成对匹配。
+func (b *Blog) AttachmentOwner() (int, int) {
+	if b.BlogType == 1 {
+		if b.BookId <= 0 {
+			return 0, 0
 		}
-	} else {
-		_, err = o.QueryTable(NewAttachment().TableNameWithPrefix()).Filter("document_id", b.DocumentId).Filter("book_id", b.BookId).All(&attachList)
-
-		if err != nil && err != orm.ErrNoRows {
-			logs.Error("查询文章附件时出错 ->", err)
-		}
+		return b.BookId, b.DocumentId
 	}
-	b.AttachList = attachList
-	return
+	return 0, b.BlogId
+}
+
+func (b *Blog) OwnsAttachment(a *Attachment) bool {
+	bookID, docID := b.AttachmentOwner()
+	return docID > 0 && a.BookId == bookID && a.DocumentId == docID
+}
+
+func (b *Blog) LinkAttach() error {
+	bookID, docID := b.AttachmentOwner()
+	if docID <= 0 {
+		return ErrPermissionDenied
+	}
+	_, err := orm.NewOrm().QueryTable(NewAttachment()).Filter("document_id", docID).Filter("book_id", bookID).All(&b.AttachList)
+	return err
 }

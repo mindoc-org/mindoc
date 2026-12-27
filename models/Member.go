@@ -2,17 +2,20 @@
 package models
 
 import (
+	"crypto/hmac"
 	"crypto/md5"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -71,20 +74,80 @@ func NewMember() *Member {
 	return &Member{}
 }
 
+func (m *Member) migrationProof(old, current string) string {
+	mac := hmac.New(sha256.New, []byte(conf.GetAppKey()))
+	fmt.Fprintf(mac, "session-migration\x00%d\x00%s\x00%s", m.MemberId, old, current)
+	return "session:" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func (m *Member) AcceptsSession(previous Member) bool {
+	if m.Status != 0 || previous.MemberId != m.MemberId || previous.Account != m.Account || previous.AuthMethod != m.AuthMethod {
+		return false
+	}
+	if previous.Password == m.Password {
+		return true
+	}
+	if previous.Password == "" || m.AuthMethod != conf.AuthMethodLocal || !utils.PasswordNeedsUpgrade(previous.Password) || utils.PasswordNeedsUpgrade(m.Password) {
+		return false
+	}
+	// Only the first request carrying a pre-upgrade session needs a lookup.
+	var record MemberToken
+	proof := m.migrationProof(previous.Password, m.Password)
+	err := orm.NewOrm().QueryTable(&record).Filter("member_id", m.MemberId).Filter("email", "").
+		Filter("is_valid", true).Filter("token", proof).One(&record, "token")
+	return err == nil && hmac.Equal([]byte(record.Token), []byte(proof))
+}
+
+func (m *Member) CanChangePassword() bool {
+	return m.AuthMethod == conf.AuthMethodLocal && m.Password != ""
+}
+
+// ChangePassword applies only to the credential verified by the caller.
+// A reset, administrative change or disablement must win over a stale form.
+func (m *Member) ChangePassword(digest string) error {
+	if !m.CanChangePassword() || digest == "" || m.Status != 0 {
+		return ErrorMemberPasswordError
+	}
+	o := orm.NewOrm()
+	if err := m.validateUpdateEmail(o); err != nil {
+		return err
+	}
+	err := withCommittedTx(o, func(tx orm.TxOrmer) error {
+		n, err := tx.QueryTable(m).Filter("member_id", m.MemberId).
+			Filter("auth_method", conf.AuthMethodLocal).Filter("status", 0).
+			Filter("password", m.Password).Update(orm.Params{"password": digest})
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrorMemberPasswordError
+		}
+		return revokeResetLinks(tx, m.MemberId)
+	})
+	if err == nil {
+		m.Password = digest
+	}
+	return err
+}
+
 // Login 用户登录.
 func (m *Member) Login(account string, password string) (*Member, error) {
 	o := orm.NewOrm()
 
 	member := &Member{}
 
-	//err := o.QueryTable(m.TableNameWithPrefix()).Filter("account", account).Filter("status", 0).One(member)
-	err := o.Raw("select * from md_members where (account = ? or email = ?) and status = 0 limit 1;", account, account).QueryRow(member)
-
-	if err != nil {
+	err := o.QueryTable(member).Filter("account", account).One(member)
+	if err == orm.ErrNoRows {
+		err = o.QueryTable(member).Filter("email", account).One(member)
+	}
+	if err != nil && err != orm.ErrNoRows {
+		return nil, err
+	}
+	if err == orm.ErrNoRows {
 		if web.AppConfig.DefaultBool("ldap_enable", false) {
 			logs.Info("转入LDAP登陆 ->", account)
 			return member.ldapLogin(account, password)
-		} else if url, err := web.AppConfig.String("http_login_url"); url != "" {
+		} else if web.AppConfig.DefaultString("http_login_url", "") != "" {
 			logs.Info("转入 HTTP 接口登陆 ->", account)
 			return member.httpLogin(account, password)
 		} else {
@@ -93,13 +156,70 @@ func (m *Member) Login(account string, password string) (*Member, error) {
 		}
 	}
 
+	if member.Status != 0 {
+		return nil, ErrorMemberPasswordError
+	}
 	switch member.AuthMethod {
 	case "local":
 		ok, err := utils.PasswordVerify(member.Password, password)
-		if ok && err == nil {
-			m.ResolveRoleName()
-			return member, nil
+		if !ok || err != nil {
+			return nil, ErrorMemberPasswordError
 		}
+		if utils.PasswordNeedsUpgrade(member.Password) {
+			// Old auto-created OAuth accounts had a shared default password.
+			if password == "123456" {
+				for _, binding := range []struct {
+					table  any
+					column string
+				}{
+					{NewWorkWeixinAccount(), "workweixin_user_id"},
+					{NewDingTalkAccount(), "dingtalk_user_id"},
+				} {
+					n, err := o.QueryTable(binding.table).Filter("member_id", member.MemberId).Filter(binding.column, member.Account).Count()
+					if err != nil {
+						return nil, err
+					}
+					if n != 0 {
+						return nil, ErrorMemberPasswordError
+					}
+				}
+			}
+			digest, err := utils.PasswordHash(password)
+			if err != nil {
+				return nil, err
+			}
+			// Do not overwrite a concurrent password reset or account change.
+			proof := member.migrationProof(member.Password, digest)
+			var updated int64
+			err = withCommittedTx(o, func(tx orm.TxOrmer) error {
+				n, err := tx.QueryTable(member).Filter("member_id", member.MemberId).Filter("account", member.Account).
+					Filter("status", 0).Filter("auth_method", "local").Filter("password", member.Password).
+					Update(orm.Params{"password": digest})
+				if err != nil || n != 1 {
+					return err
+				}
+				updated = n
+				_, err = tx.Insert(&MemberToken{MemberId: member.MemberId, Token: proof, IsValid: true})
+				return err
+			})
+			if err != nil {
+				return nil, err
+			}
+			if updated != 1 {
+				// A parallel login may already have upgraded this exact credential.
+				current, err := NewMember().Find(member.MemberId)
+				if err != nil {
+					return nil, err
+				}
+				if current.Password == member.Password || !current.AcceptsSession(*member) {
+					return nil, ErrorMemberPasswordError
+				}
+				return current, nil
+			}
+			member.Password = digest
+		}
+		member.ResolveRoleName()
+		return member, nil
 	case "ldap":
 		return member.ldapLogin(account, password)
 	case "http":
@@ -108,7 +228,6 @@ func (m *Member) Login(account string, password string) (*Member, error) {
 		return member, ErrMemberAuthMethodInvalid
 	}
 
-	return member, ErrorMemberPasswordError
 }
 
 // TmpLogin 用于钉钉临时登录
@@ -131,20 +250,24 @@ func (m *Member) ldapLogin(account string, password string) (*Member, error) {
 	var ldapOpt ldap.DialOpt
 	ldap_scheme := web.AppConfig.DefaultString("ldap_scheme", "ldap")
 	dialer := net.Dialer{Timeout: LdapDefaultTimeout}
-	if ldap_scheme == "ldaps" {
-		ldapOpt = ldap.DialWithTLSDialer(&tls.Config{InsecureSkipVerify: true}, &dialer)
-	} else {
-		ldapOpt = ldap.DialWithDialer(&dialer)
-	}
 	ldap_host, _ := web.AppConfig.String("ldap_host")
+	ldap_host = strings.Trim(ldap_host, "[]")
+	if ldap_scheme == "ldaps" {
+		ldapOpt = ldap.DialWithTLSDialer(&tls.Config{ServerName: ldap_host, MinVersion: tls.VersionTLS12}, &dialer)
+	} else if ldap_scheme == "ldap" {
+		ldapOpt = ldap.DialWithDialer(&dialer)
+	} else {
+		return nil, ErrMemberAuthMethodInvalid
+	}
 	ldap_port := web.AppConfig.DefaultInt("ldap_port", 3268)
-	ldap_url := fmt.Sprintf("%s://%s:%d", ldap_scheme, ldap_host, ldap_port)
+	ldap_url := ldap_scheme + "://" + net.JoinHostPort(ldap_host, strconv.Itoa(ldap_port))
 	lc, err := ldap.DialURL(ldap_url, ldapOpt)
 	if err != nil {
 		logs.Error("绑定 LDAP 用户失败 ->", err)
 		return m, ErrLDAPConnect
 	}
 	defer lc.Close()
+	lc.SetTimeout(LdapDefaultTimeout)
 	ldapuser, _ := web.AppConfig.String("ldap_user")
 	ldappass, _ := web.AppConfig.String("ldap_password")
 	err = lc.Bind(ldapuser, ldappass)
@@ -169,8 +292,8 @@ func (m *Member) ldapLogin(account string, password string) (*Member, error) {
 		ldapbase,
 		ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false,
 		// 修改objectClass通过配置文件获取值
-		fmt.Sprintf("(&(%s)(%s=%s))", ldapfilter, ldapattr, account),
-		[]string{"dn", "mail", "cn", "ou", "sAMAccountName"},
+		fmt.Sprintf("(&(%s)(%s=%s))", ldapfilter, ldapattr, ldap.EscapeFilter(account)),
+		[]string{"dn", ldapmail, "cn", "ou", ldapaccount},
 		nil,
 	)
 	searchResult, err := lc.Search(searchRequest)
@@ -236,79 +359,96 @@ func (m *Member) ldapLogin(account string, password string) (*Member, error) {
 	return m, nil
 }
 
-func (m *Member) httpLogin(account, password string) (*Member, error) {
-	urlStr, _ := web.AppConfig.String("http_login_url")
-	if urlStr == "" {
+type loginResponse struct {
+	Code         int    `json:"errcode"`
+	Email        string `json:"email"`
+	Avatar       string `json:"avatar"`
+	LegacyAvatar string `json:"avater"`
+	RealName     string `json:"real_name"`
+}
+
+func requestLogin(endpoint, mode, secret, account, password string) (*loginResponse, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || strings.TrimSpace(secret) == "" {
 		return nil, ErrMemberAuthMethodInvalid
 	}
-
-	val := url.Values{
-		"account":  []string{account},
-		"password": []string{password},
-		"time":     []string{strconv.FormatInt(time.Now().Unix(), 10)},
+	// Keep tenant/routing parameters, but never send conflicting versions of signed fields.
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil || query.Has("account") || query.Has("password") || query.Has("time") || query.Has("sn") {
+		return nil, ErrMemberAuthMethodInvalid
 	}
-	h := md5.New()
-	h.Write([]byte(val.Encode() + web.AppConfig.DefaultString("http_login_secret", "")))
-
-	val.Add("sn", hex.EncodeToString(h.Sum(nil)))
-
-	resp, err := http.PostForm(urlStr, val)
+	val := url.Values{
+		"account":  {account},
+		"password": {password},
+		"time":     {strconv.FormatInt(time.Now().Unix(), 10)},
+	}
+	switch mode {
+	case "hmac-sha256":
+		if u.Scheme != "https" {
+			return nil, ErrMemberAuthMethodInvalid
+		}
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(val.Encode()))
+		val.Set("sn", hex.EncodeToString(mac.Sum(nil)))
+	case "legacy":
+		// Existing integrations sign the encoded form followed by their shared secret.
+		sum := md5.Sum([]byte(val.Encode() + secret))
+		val.Set("sn", hex.EncodeToString(sum[:]))
+	default:
+		return nil, ErrMemberAuthMethodInvalid
+	}
+	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(val.Encode()))
 	if err != nil {
-		logs.Error("通过接口登录失败 -> ", urlStr, account, err)
+		return nil, ErrMemberAuthMethodInvalid
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Cache-Control", "no-store")
+	resp, err := client.Do(req)
+	if err != nil {
 		return nil, ErrHTTPServerFail
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, ErrHTTPServerFail
+	}
+	const maxResponse = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	var result loginResponse
+	if err != nil || len(body) > maxResponse || json.Unmarshal(body, &result) != nil || result.Code != 200 {
+		return nil, ErrHTTPServerFail
+	}
+	return &result, nil
+}
 
-	body, err := ioutil.ReadAll(resp.Body)
+func (m *Member) httpLogin(account, password string) (*Member, error) {
+	endpoint, _ := web.AppConfig.String("http_login_url")
+	secret, _ := web.AppConfig.String("http_login_secret")
+	mode := web.AppConfig.DefaultString("http_login_sign", "legacy")
+	result, err := requestLogin(endpoint, mode, secret, account, password)
 	if err != nil {
-		logs.Error("读取接口返回值失败 -> ", urlStr, account, err)
-		return nil, ErrHTTPServerFail
-	}
-	logs.Info("HTTP 登录接口返回数据 ->", string(body))
-
-	var result map[string]interface{}
-
-	if err := json.Unmarshal(body, &result); err != nil {
-		logs.Error("解析接口返回值失败 -> ", urlStr, account, string(body))
-		return nil, ErrHTTPServerFail
-	}
-
-	if code, ok := result["errcode"]; !ok || code.(float64) != 200 {
-
-		if msg, ok := result["message"]; ok {
-			return nil, errors.New(msg.(string))
-		}
-		return nil, ErrHTTPServerFail
+		return nil, err
 	}
 	if m.MemberId <= 0 {
-		member := NewMember()
-
-		if email, ok := result["email"]; !ok || email == "" {
-			return nil, errors.New("接口返回的数据缺少邮箱字段")
-		} else {
-			member.Email = email.(string)
+		m.Email = result.Email
+		m.Avatar = result.Avatar
+		if m.Avatar == "" {
+			m.Avatar = result.LegacyAvatar
 		}
-
-		if avatar, ok := result["avater"]; ok && avatar != "" {
-			member.Avatar = avatar.(string)
-		} else {
-			member.Avatar = conf.URLForWithCdnImage("/static/images/headimgurl.jpg")
+		if m.Avatar == "" {
+			m.Avatar = conf.URLForWithCdnImage("/static/images/headimgurl.jpg")
 		}
-		if realName, ok := result["real_name"]; ok && realName != "" {
-			member.RealName = realName.(string)
-		}
-		member.Account = account
-		member.Password = password
-		member.AuthMethod = "http"
-		member.Role = conf.SystemRole(web.AppConfig.DefaultInt("ldap_user_role", 2))
-		member.CreateTime = time.Now()
-		if err := member.Add(); err != nil {
+		m.RealName = result.RealName
+		m.Account = account
+		m.AuthMethod = "http"
+		m.Role = conf.SystemRole(web.AppConfig.DefaultInt("ldap_user_role", 2))
+		m.CreateTime = time.Now()
+		if err := m.Add(); err != nil {
 			logs.Error("自动注册用户错误", err)
-			return m, ErrorMemberPasswordError
+			return nil, ErrorMemberPasswordError
 		}
-		member.ResolveRoleName()
-		*m = *member
 	}
+	m.ResolveRoleName()
 	return m, nil
 }
 
@@ -325,8 +465,11 @@ func (m *Member) Add() error {
 	if !utils.ValidEmail(m.Email) {
 		return errors.New("邮箱格式不正确")
 	}
+	if m.AuthMethod == "" {
+		m.AuthMethod = "local"
+	}
 	if m.AuthMethod == "local" {
-		if l := strings.Count(m.Password, ""); l < 6 || l >= 50 {
+		if l := len([]rune(m.Password)); l < 6 || l > 50 {
 			return errors.New("密码不能为空且必须在6-50个字符之间")
 		}
 	}
@@ -334,18 +477,16 @@ func (m *Member) Add() error {
 		return errors.New("邮箱已被使用")
 	}
 
-	hash, err := utils.PasswordHash(m.Password)
-
-	if err != nil {
-		logs.Error("加密用户密码失败 =>", err)
-		return errors.New("加密用户密码失败")
+	if m.AuthMethod == "local" {
+		hash, err := utils.PasswordHash(m.Password)
+		if err != nil {
+			return errors.New("加密用户密码失败")
+		}
+		m.Password = hash
+	} else {
+		m.Password = ""
 	}
-
-	m.Password = hash
-	if m.AuthMethod == "" {
-		m.AuthMethod = "local"
-	}
-	_, err = o.Insert(m)
+	_, err := o.Insert(m)
 
 	if err != nil {
 		logs.Error("保存用户数据到数据时失败 =>", err)
@@ -355,17 +496,34 @@ func (m *Member) Add() error {
 	return nil
 }
 
-// Update 更新用户信息.
-func (m *Member) Update(cols ...string) error {
-	o := orm.NewOrm()
-
+func (m *Member) validateUpdateEmail(o orm.Ormer) error {
 	if m.Email == "" {
 		return errors.New("邮箱不能为空")
 	}
-	if c, err := o.QueryTable(m.TableNameWithPrefix()).Filter("email", m.Email).Exclude("member_id", m.MemberId).Count(); err == nil && c > 0 {
+	if c, err := o.QueryTable(m).Filter("email", m.Email).Exclude("member_id", m.MemberId).Count(); err == nil && c > 0 {
 		return errors.New("邮箱已被使用")
 	}
-	if _, err := o.Update(m, cols...); err != nil {
+	return nil
+}
+
+// Update 更新用户信息.
+func (m *Member) Update(cols ...string) error {
+	o := orm.NewOrm()
+	if err := m.validateUpdateEmail(o); err != nil {
+		return err
+	}
+	var err error
+	if len(cols) == 0 || slices.ContainsFunc(cols, func(col string) bool { return strings.EqualFold(col, "password") }) {
+		err = withCommittedTx(o, func(tx orm.TxOrmer) error {
+			if _, err := tx.Update(m, cols...); err != nil {
+				return err
+			}
+			return revokeResetLinks(tx, m.MemberId)
+		})
+	} else {
+		_, err = o.Update(m, cols...)
+	}
+	if err != nil {
 		logs.Error("保存用户信息失败=>", err)
 		return errors.New("保存用户信息失败")
 	}
@@ -375,7 +533,7 @@ func (m *Member) Update(cols ...string) error {
 func (m *Member) Find(id int, cols ...string) (*Member, error) {
 	o := orm.NewOrm()
 
-	if err := o.QueryTable(m.TableNameWithPrefix()).Filter("member_id", id).One(m, cols...); err != nil {
+	if err := o.QueryTable(m).Filter("member_id", id).One(m, cols...); err != nil {
 		return m, err
 	}
 	m.ResolveRoleName()
@@ -398,7 +556,7 @@ func (m *Member) ResolveRoleName() {
 func (m *Member) FindByAccount(account string) (*Member, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter("account", account).One(m)
+	err := o.QueryTable(m).Filter("account", account).One(m)
 
 	if err == nil {
 		m.ResolveRoleName()
@@ -411,7 +569,7 @@ func (m *Member) FindByAccountList(accounts ...string) ([]*Member, error) {
 	o := orm.NewOrm()
 
 	var members []*Member
-	_, err := o.QueryTable(m.TableNameWithPrefix()).Filter("account__in", accounts).All(&members)
+	_, err := o.QueryTable(m).Filter("account__in", accounts).All(&members)
 
 	if err == nil {
 		for _, item := range members {
@@ -429,13 +587,13 @@ func (m *Member) FindToPager(pageIndex, pageSize int) ([]*Member, int, error) {
 
 	offset := (pageIndex - 1) * pageSize
 
-	totalCount, err := o.QueryTable(m.TableNameWithPrefix()).Count()
+	totalCount, err := o.QueryTable(m).Count()
 
 	if err != nil {
 		return members, 0, err
 	}
 
-	_, err = o.QueryTable(m.TableNameWithPrefix()).OrderBy("-member_id").Offset(offset).Limit(pageSize).All(&members)
+	_, err = o.QueryTable(m).OrderBy("-member_id").Offset(offset).Limit(pageSize).All(&members)
 
 	if err != nil {
 		return members, 0, err
@@ -459,7 +617,7 @@ func (m *Member) IsAdministrator() bool {
 func (m *Member) FindByFieldFirst(field string, value interface{}) (*Member, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(m.TableNameWithPrefix()).Filter(field, value).OrderBy("-member_id").One(m)
+	err := o.QueryTable(m).Filter(field, value).OrderBy("-member_id").One(m)
 
 	return m, err
 }
@@ -487,12 +645,12 @@ func (m *Member) Valid(is_hash_password bool) error {
 	}
 	//如果是未加密密码，需要校验密码格式
 	if !is_hash_password {
-		if l := strings.Count(m.Password, ""); m.Password == "" || l > 50 || l < 6 {
+		if l := len([]rune(m.Password)); m.Password == "" || l > 50 || l < 6 {
 			return ErrMemberPasswordFormatError
 		}
 	}
 	//校验邮箱是否呗使用
-	if member, err := NewMember().FindByFieldFirst("email", m.Account); err == nil && member.MemberId > 0 {
+	if member, err := NewMember().FindByFieldFirst("email", m.Email); err == nil && member.MemberId > 0 {
 		if m.MemberId > 0 && m.MemberId != member.MemberId {
 			return ErrMemberEmailExist
 		}
@@ -528,73 +686,73 @@ func (m *Member) Delete(oldId int, newId int) error {
 	if err != nil {
 		return err
 	}
-	_, err = o.Raw("DELETE FROM md_dingtalk_accounts WHERE member_id = ?", oldId).Exec()
+	_, err = o.Raw("DELETE FROM " + siteTable("dingtalk_accounts") + " WHERE member_id = ?", oldId).Exec()
 	if err != nil {
 		o.Rollback()
 		return err
 	}
-	_, err = o.Raw("DELETE FROM md_workweixin_accounts WHERE member_id = ?", oldId).Exec()
-	if err != nil {
-		o.Rollback()
-		return err
-	}
-
-	_, err = o.Raw("DELETE FROM md_members WHERE member_id = ?", oldId).Exec()
-	if err != nil {
-		o.Rollback()
-		return err
-	}
-	_, err = o.Raw("UPDATE md_attachment SET create_at = ? WHERE create_at = ?", newId, oldId).Exec()
-
+	_, err = o.Raw("DELETE FROM " + siteTable("workweixin_accounts") + " WHERE member_id = ?", oldId).Exec()
 	if err != nil {
 		o.Rollback()
 		return err
 	}
 
-	_, err = o.Raw("UPDATE md_books SET member_id = ? WHERE member_id = ?", newId, oldId).Exec()
+	_, err = o.Raw("DELETE FROM " + siteTable("members") + " WHERE member_id = ?", oldId).Exec()
 	if err != nil {
 		o.Rollback()
 		return err
 	}
-	_, err = o.Raw("UPDATE md_document_history SET member_id=? WHERE member_id = ?", newId, oldId).Exec()
-	if err != nil {
-		o.Rollback()
-		return err
-	}
-	_, err = o.Raw("UPDATE md_document_history SET modify_at=? WHERE modify_at = ?", newId, oldId).Exec()
-	if err != nil {
-		o.Rollback()
-		return err
-	}
-	_, err = o.Raw("UPDATE md_documents SET member_id = ? WHERE member_id = ?;", newId, oldId).Exec()
-	if err != nil {
-		o.Rollback()
-		return err
-	}
-	_, err = o.Raw("UPDATE md_documents SET modify_at = ? WHERE modify_at = ?", newId, oldId).Exec()
-	if err != nil {
-		o.Rollback()
-		return err
-	}
-	_, err = o.Raw("UPDATE md_blogs SET member_id = ? WHERE member_id = ?;", newId, oldId).Exec()
+	_, err = o.Raw("UPDATE " + siteTable("attachment") + " SET create_at = ? WHERE create_at = ?", newId, oldId).Exec()
 
 	if err != nil {
 		o.Rollback()
 		return err
 	}
-	_, err = o.Raw("UPDATE md_blogs SET modify_at = ? WHERE modify_at = ?", newId, oldId).Exec()
+
+	_, err = o.Raw("UPDATE " + siteTable("books") + " SET member_id = ? WHERE member_id = ?", newId, oldId).Exec()
+	if err != nil {
+		o.Rollback()
+		return err
+	}
+	_, err = o.Raw("UPDATE " + siteTable("document_history") + " SET member_id=? WHERE member_id = ?", newId, oldId).Exec()
+	if err != nil {
+		o.Rollback()
+		return err
+	}
+	_, err = o.Raw("UPDATE " + siteTable("document_history") + " SET modify_at=? WHERE modify_at = ?", newId, oldId).Exec()
+	if err != nil {
+		o.Rollback()
+		return err
+	}
+	_, err = o.Raw("UPDATE " + siteTable("documents") + " SET member_id = ? WHERE member_id = ?;", newId, oldId).Exec()
+	if err != nil {
+		o.Rollback()
+		return err
+	}
+	_, err = o.Raw("UPDATE " + siteTable("documents") + " SET modify_at = ? WHERE modify_at = ?", newId, oldId).Exec()
+	if err != nil {
+		o.Rollback()
+		return err
+	}
+	_, err = o.Raw("UPDATE " + siteTable("blogs") + " SET member_id = ? WHERE member_id = ?;", newId, oldId).Exec()
+
+	if err != nil {
+		o.Rollback()
+		return err
+	}
+	_, err = o.Raw("UPDATE " + siteTable("blogs") + " SET modify_at = ? WHERE modify_at = ?", newId, oldId).Exec()
 	if err != nil {
 		o.Rollback()
 		return err
 	}
 
-	_, err = o.Raw("UPDATE md_templates SET modify_at = ? WHERE modify_at = ?", newId, oldId).Exec()
+	_, err = o.Raw("UPDATE " + siteTable("templates") + " SET modify_at = ? WHERE modify_at = ?", newId, oldId).Exec()
 	if err != nil {
 		o.Rollback()
 		return err
 	}
 
-	_, err = o.Raw("UPDATE md_templates SET member_id = ? WHERE member_id = ?", newId, oldId).Exec()
+	_, err = o.Raw("UPDATE " + siteTable("templates") + " SET member_id = ? WHERE member_id = ?", newId, oldId).Exec()
 	if err != nil {
 		o.Rollback()
 		return err
@@ -616,7 +774,7 @@ func (m *Member) Delete(oldId int, newId int) error {
 	//}
 	var relationshipList []*Relationship
 
-	_, err = o.QueryTable(NewRelationship().TableNameWithPrefix()).Filter("member_id", oldId).Limit(math.MaxInt32).All(&relationshipList)
+	_, err = o.QueryTable(NewRelationship()).Filter("member_id", oldId).Limit(math.MaxInt32).All(&relationshipList)
 
 	if err == nil {
 		for _, relationship := range relationshipList {
@@ -624,7 +782,7 @@ func (m *Member) Delete(oldId int, newId int) error {
 			if relationship.RoleId == 0 {
 				rel := NewRelationship()
 
-				err = o.QueryTable(relationship.TableNameWithPrefix()).Filter("book_id", relationship.BookId).Filter("member_id", newId).One(rel)
+				err = o.QueryTable(relationship).Filter("book_id", relationship.BookId).Filter("member_id", newId).One(rel)
 				if err == nil {
 					if _, err := o.Delete(relationship); err != nil {
 						logs.Error(err)

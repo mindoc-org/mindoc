@@ -39,7 +39,7 @@ func (m *TeamRelationship) TableUnique() [][]string {
 	return [][]string{{"team_id", "book_id"}}
 }
 func (m *TeamRelationship) QueryTable() orm.QuerySeter {
-	return orm.NewOrm().QueryTable(m.TableNameWithPrefix())
+	return orm.NewOrm().QueryTable(m)
 }
 
 func NewTeamRelationship() *TeamRelationship {
@@ -122,7 +122,7 @@ func (m *TeamRelationship) FindToPager(teamId, pageIndex, pageSize int) (list []
 
 	o := orm.NewOrm()
 
-	_, err = o.QueryTable(m.TableNameWithPrefix()).Filter("team_id", teamId).OrderBy("-team_relationship_id").Offset(offset).Limit(pageSize).All(&list)
+	_, err = o.QueryTable(m).Filter("team_id", teamId).OrderBy("-team_relationship_id").Offset(offset).Limit(pageSize).All(&list)
 
 	if err != nil {
 		logs.Error("查询团队项目时出错 ->", err)
@@ -180,8 +180,8 @@ func (m *TeamRelationship) FindNotJoinBookByName(teamId int, bookName string, li
 	o := orm.NewOrm()
 
 	sql := `select book.book_id,book.book_name
-from  md_books as book
-where book.book_id not in (select team.book_id from md_team_relationship as team where team_id=?)
+from  ` + siteTable("books") + ` as book
+where book.book_id not in (select team.book_id from ` + siteTable("team_relationship") + ` as team where team_id=?)
 and book.book_name like ? order by book_id desc limit ?;`
 
 	books := make([]*Book, 0)
@@ -215,8 +215,8 @@ func (m *TeamRelationship) FindNotJoinBookByBookIdentify(bookId int, teamName st
 
 	o := orm.NewOrm()
 	sql := `select *
-from md_teams as team
-where team.team_id not in (select rel.team_id from md_team_relationship as rel where rel.book_id = ?) 
+from ` + siteTable("teams") + ` as team
+where team.team_id not in (select rel.team_id from ` + siteTable("team_relationship") + ` as rel where rel.book_id = ?)
 and team.team_name like ? 
 order by team.team_id desc limit ?;`
 	teams := make([]*Team, 0)
@@ -254,7 +254,7 @@ func (m *TeamRelationship) FindByBookToPager(bookId, pageIndex, pageSize int) (l
 
 	o := orm.NewOrm()
 
-	_, err = o.QueryTable(m.TableNameWithPrefix()).Filter("book_id", bookId).OrderBy("-team_relationship_id").Offset(offset).Limit(pageSize).All(&list)
+	_, err = o.QueryTable(m).Filter("book_id", bookId).OrderBy("-team_relationship_id").Offset(offset).Limit(pageSize).All(&list)
 
 	if err != nil {
 		logs.Error("查询团队项目时出错 ->", err)

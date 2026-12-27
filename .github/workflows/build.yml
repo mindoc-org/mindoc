@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ "master" ]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: ${{ matrix.config.name }}
@@ -39,9 +42,25 @@ jobs:
           go mod tidy -diff
           go build -mod=readonly -tags mindoc_release -v -o ${{ matrix.config.binary }} ${{ runner.os == 'Windows' && '-ldflags=-extldflags=-static' || '' }} .
 
+      # Build the original v2.3.0 release separately from the working tree.
+      - uses: actions/checkout@v4
+        with:
+          ref: 9f5f4547204713c5fe6e6bdefaabcdde45cd389c
+          path: .ci/v230
+          persist-credentials: false
+      - name: Build v2.3.0 for session migration
+        working-directory: .ci/v230
+        run: go build -mod=readonly -tags mindoc_release -o v230.exe ${{ runner.os == 'Windows' && '-ldflags=-extldflags=-static' || '' }} .
+
       # TestSend contacts a real SMTP server.
       - name: Test
+        env:
+          MINDOC_TEST_V230_BINARY: ${{ github.workspace }}/.ci/v230/v230.exe
         run: go test -mod=readonly -count=1 -skip '^TestSend$' ./...
+
+      - name: Race-check concurrent ebook exports
+        if: runner.os == 'Linux'
+        run: go test -mod=readonly -race -count=3 ./converter
 
       - name: Check Go vulnerabilities
         if: runner.os == 'Linux'

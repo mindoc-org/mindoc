@@ -2,14 +2,9 @@ package models
 
 import (
 	"context"
-	"crypto/md5"
-	"errors"
 	"fmt"
-	"io"
-	"io/ioutil"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,14 +17,14 @@ import (
 	"github.com/beego/i18n"
 	"github.com/mindoc-org/mindoc/conf"
 	"github.com/mindoc-org/mindoc/utils"
-	"github.com/mindoc-org/mindoc/utils/cryptil"
-	"github.com/mindoc-org/mindoc/utils/filetil"
-	"github.com/mindoc-org/mindoc/utils/requests"
-	"github.com/mindoc-org/mindoc/utils/ziptil"
-	"github.com/russross/blackfriday/v2"
 )
 
-var releaseQueue = make(chan int, 500)
+type bookRelease struct {
+	id   int
+	lang string
+}
+
+var releaseQueue = make(chan bookRelease, 500)
 var once = sync.Once{}
 
 // Book struct .
@@ -109,7 +104,7 @@ func (book *Book) TableNameWithPrefix() string {
 }
 
 func (book *Book) QueryTable() orm.QuerySeter {
-	return orm.NewOrm().QueryTable(book.TableNameWithPrefix())
+	return orm.NewOrm().QueryTable(book)
 }
 
 func NewBook() *Book {
@@ -163,7 +158,7 @@ func (book *Book) Find(id int, cols ...string) (*Book, error) {
 	}
 	o := orm.NewOrm()
 
-	err := o.QueryTable(book.TableNameWithPrefix()).Filter("book_id", id).One(book, cols...)
+	err := o.QueryTable(book).Filter("book_id", id).One(book, cols...)
 
 	return book, err
 }
@@ -193,17 +188,12 @@ func (book *Book) Update(cols ...string) error {
 func (book *Book) Copy(identify string) error {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(book.TableNameWithPrefix()).Filter("identify", identify).One(book)
+	err := o.QueryTable(book).Filter("identify", identify).One(book)
 
 	if err != nil {
 		logs.Error("查询项目时出错 -> ", err)
 		return err
 	}
-	if _, err := o.Begin(); err != nil {
-		logs.Error("开启事物时出错 -> ", err)
-		return err
-	}
-
 	bookId := book.BookId
 	book.BookId = 0
 	book.Identify = book.Identify + fmt.Sprintf("%s-%s", identify, strconv.FormatInt(time.Now().UnixNano(), 32))
@@ -212,90 +202,33 @@ func (book *Book) Copy(identify string) error {
 	book.CommentCount = 0
 	book.HistoryCount = 0
 
-	/* v2 version of beego remove the o.Rollback api for transaction operation.
-	 * typically, in v1, you can write code like this:
-	 *
-	 *		o := orm.NewOrm()
-	 *		if err := o.Operateion(); err != nil {
-	 *			o.Rollback()
-	 *			...
-	 *		}
-	 *
-	 * however, in v2, this is not available. beego will handles the transaction in new way using
-	 * cluster. the new code is like below:
-	 *
-	 * 		o := orm.NewOrm()
-	 * 		if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error{
-	 *			err := o.Operations()
-	 *			if err != nil {
-	 *				return err
-	 * 			}
-	 *			...
-	 * 		}); err != nil {
-	 *			...
-	 * 		}
-	 *
-	 * 	when operation failed, it will automatically calls o.Rollback() for TxOrmer.
-	 *  more details see https://beego.me/docs/mvc/model/transaction.md
-	 */
-	if err := o.DoTx(func(ctx context.Context, txo orm.TxOrmer) error {
-		_, err := txo.Insert(book)
-		return err
-
-	}); err != nil {
-		logs.Error("复制项目时出错： %s", err)
-		return err
-	}
-
-	var rels []*Relationship
-
-	if err := o.DoTx(func(ctx context.Context, txo orm.TxOrmer) error {
-		_, err := txo.QueryTable(NewRelationship().TableNameWithPrefix()).Filter("book_id", bookId).All(&rels)
-		return err
-	}); err != nil {
-		logs.Error("复制项目关系时出错 -> ", err)
-		return err
-	}
-
-	for _, rel := range rels {
-		rel.BookId = book.BookId
-		rel.RelationshipId = 0
-		if err := o.DoTx(func(ctx context.Context, txo orm.TxOrmer) error {
-			_, err := txo.Insert(rel)
-			return err
-		}); err != nil {
-			logs.Error("复制项目关系时出错 -> ", err)
+	return withCommittedTx(o, func(tx orm.TxOrmer) error {
+		if _, err := tx.Insert(book); err != nil {
 			return err
 		}
-	}
-
-	var docs []*Document
-
-	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err := txOrm.QueryTable(NewDocument().TableNameWithPrefix()).Filter("book_id", bookId).Filter("parent_id", 0).All(&docs)
-		return err
-	}); err != nil && err != orm.ErrNoRows {
-		logs.Error("读取项目文档时出错 -> ", err)
-		return err
-	}
-
-	if len(docs) > 0 {
-		if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-			return recursiveInsertDocument(docs, txOrm, book.BookId, 0)
-		}); err != nil {
-			logs.Error("复制项目时出错 -> ", err)
+		var rels []*Relationship
+		if _, err := tx.QueryTable(NewRelationship()).Filter("book_id", bookId).Limit(-1).All(&rels); err != nil {
 			return err
 		}
-	}
-
-	return nil
+		for _, rel := range rels {
+			rel.BookId, rel.RelationshipId = book.BookId, 0
+			if _, err := tx.Insert(rel); err != nil {
+				return err
+			}
+		}
+		var docs []*Document
+		if _, err := tx.QueryTable(NewDocument()).Filter("book_id", bookId).Filter("parent_id", 0).Limit(-1).All(&docs); err != nil {
+			return err
+		}
+		return recursiveInsertDocument(docs, tx, book.BookId, 0)
+	})
 }
 
 // 递归的复制文档
 func recursiveInsertDocument(docs []*Document, o orm.TxOrmer, bookId int, parentId int) error {
 	for _, doc := range docs {
 
-		docId := doc.DocumentId
+		docId, sourceBook := doc.DocumentId, doc.BookId
 		doc.DocumentId = 0
 		doc.ParentId = parentId
 		doc.BookId = bookId
@@ -307,20 +240,20 @@ func recursiveInsertDocument(docs []*Document, o orm.TxOrmer, bookId int, parent
 		}
 
 		var attachList []*Attachment
-		//读取所有附件列表
-		if _, err := o.QueryTable(NewAttachment().TableNameWithPrefix()).Filter("document_id", docId).All(&attachList); err == nil {
-			for _, attach := range attachList {
-				attach.BookId = bookId
-				attach.DocumentId = doc.DocumentId
-				attach.AttachmentId = 0
-				if _, err := o.Insert(attach); err != nil {
-					return err
-				}
+		if _, err := o.QueryTable(NewAttachment()).Filter("book_id", sourceBook).Filter("document_id", docId).Limit(-1).All(&attachList); err != nil {
+			return err
+		}
+		for _, attach := range attachList {
+			attach.BookId = bookId
+			attach.DocumentId = doc.DocumentId
+			attach.AttachmentId = 0
+			if _, err := o.Insert(attach); err != nil {
+				return err
 			}
 		}
 		var subDocs []*Document
 
-		if _, err := o.QueryTable(NewDocument().TableNameWithPrefix()).Filter("parent_id", docId).All(&subDocs); err != nil && err != orm.ErrNoRows {
+		if _, err := o.QueryTable(NewDocument()).Filter("book_id", sourceBook).Filter("parent_id", docId).Limit(-1).All(&subDocs); err != nil && err != orm.ErrNoRows {
 			logs.Error("读取文档时出错 -> ", err)
 			return err
 		}
@@ -339,7 +272,7 @@ func (book *Book) FindByField(field string, value interface{}, cols ...string) (
 	o := orm.NewOrm()
 
 	var books []*Book
-	_, err := o.QueryTable(book.TableNameWithPrefix()).Filter(field, value).All(&books, cols...)
+	_, err := o.QueryTable(book).Filter(field, value).All(&books, cols...)
 
 	return books, err
 }
@@ -348,7 +281,7 @@ func (book *Book) FindByField(field string, value interface{}, cols ...string) (
 func (book *Book) FindByFieldFirst(field string, value interface{}) (*Book, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(book.TableNameWithPrefix()).Filter(field, value).One(book)
+	err := o.QueryTable(book).Filter(field, value).One(book)
 
 	return book, err
 
@@ -358,9 +291,17 @@ func (book *Book) FindByFieldFirst(field string, value interface{}) (*Book, erro
 func (book *Book) FindByIdentify(identify string, cols ...string) (*Book, error) {
 	o := orm.NewOrm()
 
-	err := o.QueryTable(book.TableNameWithPrefix()).Filter("identify", identify).One(book, cols...)
+	err := o.QueryTable(book).Filter("identify", identify).One(book, cols...)
 
 	return book, err
+}
+
+// 同一个项目可能经多个团队授权。每个项目仅返回该成员的最高团队权限。
+func teamBookJoin() string {
+	return ` LEFT JOIN (SELECT tr.book_id, MIN(tm.role_id) AS role_id
+        FROM ` + siteTable("team_relationship") + ` AS tr
+        JOIN ` + siteTable("team_member") + ` AS tm ON tm.team_id=tr.team_id
+        WHERE tm.member_id=? GROUP BY tr.book_id) AS team ON team.book_id=book.book_id `
 }
 
 // 分页查询指定用户的项目
@@ -368,19 +309,10 @@ func (book *Book) FindToPager(pageIndex, pageSize, memberId int, lang string) (b
 
 	o := orm.NewOrm()
 
-	//sql1 := "SELECT COUNT(book.book_id) AS total_count FROM " + book.TableNameWithPrefix() + " AS book LEFT JOIN " +
-	//	relationship.TableNameWithPrefix() + " AS rel ON book.book_id=rel.book_id AND rel.member_id = ? WHERE rel.relationship_id > 0 "
-
-	sql1 := `SELECT
-count(*) AS total_count
-FROM md_books AS book
-  LEFT JOIN md_relationship AS rel ON book.book_id = rel.book_id AND rel.member_id = ?
-  left join (select book_id,min(role_id) as role_id
-             from (select book_id,team_member_id,role_id
-                   from md_team_relationship as mtr
-                     left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )
-					as t group by t.book_id)
-			as team on team.book_id=book.book_id WHERE rel.role_id >= 0 or team.role_id >= 0`
+	sql1 := `SELECT count(*) AS total_count
+FROM ` + siteTable("books") + ` AS book
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON book.book_id = rel.book_id AND rel.member_id = ?
+  ` + teamBookJoin() + ` WHERE rel.role_id >= 0 or team.role_id >= 0`
 
 	err = o.Raw(sql1, memberId, memberId).QueryRow(&totalCount)
 
@@ -390,26 +322,15 @@ FROM md_books AS book
 
 	offset := (pageIndex - 1) * pageSize
 
-	//sql2 := "SELECT book.*,rel.member_id,rel.role_id,m.account as create_name FROM " + book.TableNameWithPrefix() + " AS book" +
-	//	" LEFT JOIN " + relationship.TableNameWithPrefix() + " AS rel ON book.book_id=rel.book_id AND rel.member_id = ?" +
-	//	" LEFT JOIN " + relationship.TableNameWithPrefix() + " AS rel1 ON book.book_id=rel1.book_id  AND rel1.role_id=0" +
-	//	" LEFT JOIN " + NewMember().TableNameWithPrefix() + " AS m ON rel1.member_id=m.member_id " +
-	//	" WHERE rel.relationship_id > 0 ORDER BY book.order_index DESC,book.book_id DESC LIMIT " + fmt.Sprintf("%d,%d", pageSize, offset)
-
 	sql2 := `SELECT
   book.*,
   case when rel.relationship_id  is null then team.role_id else rel.role_id end as role_id,
   m.account as create_name
-FROM md_books AS book
-  LEFT JOIN md_relationship AS rel ON book.book_id = rel.book_id AND rel.member_id = ?
-  left join (select book_id,min(role_id) as role_id
-             from (select book_id,team_member_id,role_id
-                   from md_team_relationship as mtr
-                     left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )
-					as t group by book_id) as team 
-			on team.book_id=book.book_id
-  LEFT JOIN md_relationship AS rel1 ON book.book_id = rel1.book_id AND rel1.role_id = 0
-  LEFT JOIN md_members AS m ON rel1.member_id = m.member_id
+FROM ` + siteTable("books") + ` AS book
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON book.book_id = rel.book_id AND rel.member_id = ?
+  ` + teamBookJoin() + `
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel1 ON book.book_id = rel1.book_id AND rel1.role_id = 0
+  LEFT JOIN ` + siteTable("members") + ` AS m ON rel1.member_id = m.member_id
 WHERE rel.role_id >= 0 or team.role_id >= 0
 ORDER BY book.order_index, book.book_id DESC limit ? offset ?`
 
@@ -418,7 +339,7 @@ ORDER BY book.order_index, book.book_id DESC limit ? offset ?`
 		logs.Error("分页查询项目列表 => ", err)
 		return
 	}
-	sql := "SELECT m.account,doc.modify_time FROM md_documents AS doc LEFT JOIN md_members AS m ON doc.modify_at=m.member_id WHERE book_id = ? LIMIT 1 ORDER BY doc.modify_time DESC"
+	sql := "SELECT m.account,doc.modify_time FROM " + siteTable("documents") + " AS doc LEFT JOIN " + siteTable("members") + " AS m ON doc.modify_at=m.member_id WHERE book_id = ? ORDER BY doc.modify_time DESC, doc.document_id DESC LIMIT 1"
 
 	if len(books) > 0 {
 		for index, book := range books {
@@ -460,7 +381,7 @@ func (book *Book) ThoroughDeleteBook(id int) error {
 
 	//删除附件,这里没有删除实际物理文件
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err = txOrm.Raw("DELETE FROM "+NewAttachment().TableNameWithPrefix()+" WHERE book_id=?", book.BookId).Exec()
+		_, err = txOrm.Raw("DELETE FROM "+escape_name(NewAttachment().TableNameWithPrefix())+" WHERE book_id=?", book.BookId).Exec()
 		return err
 	}); err != nil {
 		return err
@@ -470,9 +391,9 @@ func (book *Book) ThoroughDeleteBook(id int) error {
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
 		// 先查询该项目下的所有文档ID，然后删除对应的倒排索引
 		var docIds []int
-		_, err := txOrm.Raw("SELECT document_id FROM "+NewDocument().TableNameWithPrefix()+" WHERE book_id = ?", book.BookId).QueryRows(&docIds)
+		_, err := txOrm.Raw("SELECT document_id FROM "+escape_name(NewDocument().TableNameWithPrefix())+" WHERE book_id = ?", book.BookId).QueryRows(&docIds)
 		if err == nil && len(docIds) > 0 {
-			indexTable := NewContentReverseIndex().TableNameWithPrefix()
+			indexTable := escape_name(NewContentReverseIndex().TableNameWithPrefix())
 			// 删除 content_type=1 (Document) 且 content_id 在 docIds 中的倒排索引
 			placeholders := make([]string, len(docIds))
 			args := make([]interface{}, len(docIds)+1)
@@ -492,14 +413,14 @@ func (book *Book) ThoroughDeleteBook(id int) error {
 
 	//删除文档
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err = txOrm.Raw("DELETE FROM "+NewDocument().TableNameWithPrefix()+" WHERE book_id = ?", book.BookId).Exec()
+		_, err = txOrm.Raw("DELETE FROM "+escape_name(NewDocument().TableNameWithPrefix())+" WHERE book_id = ?", book.BookId).Exec()
 		return err
 	}); err != nil {
 		return err
 	}
 	//删除项目
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err = txOrm.Raw("DELETE FROM "+book.TableNameWithPrefix()+" WHERE book_id = ?", book.BookId).Exec()
+		_, err = txOrm.Raw("DELETE FROM "+escape_name(book.TableNameWithPrefix())+" WHERE book_id = ?", book.BookId).Exec()
 		return err
 	}); err != nil {
 		return err
@@ -508,14 +429,14 @@ func (book *Book) ThoroughDeleteBook(id int) error {
 	//删除关系
 
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err = txOrm.Raw("DELETE FROM "+NewRelationship().TableNameWithPrefix()+" WHERE book_id = ?", book.BookId).Exec()
+		_, err = txOrm.Raw("DELETE FROM "+escape_name(NewRelationship().TableNameWithPrefix())+" WHERE book_id = ?", book.BookId).Exec()
 		return err
 	}); err != nil {
 		return err
 	}
 
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err = txOrm.Raw(fmt.Sprintf("DELETE FROM %s WHERE book_id=?", NewTeamRelationship().TableNameWithPrefix()), book.BookId).Exec()
+		_, err = txOrm.Raw(fmt.Sprintf("DELETE FROM %s WHERE book_id=?", escape_name(NewTeamRelationship().TableNameWithPrefix())), book.BookId).Exec()
 		return err
 	}); err != nil {
 		return err
@@ -523,7 +444,7 @@ func (book *Book) ThoroughDeleteBook(id int) error {
 	//删除模板
 
 	if err := o.DoTx(func(ctx context.Context, txOrm orm.TxOrmer) error {
-		_, err = txOrm.Raw("DELETE FROM "+NewTemplate().TableNameWithPrefix()+" WHERE book_id = ?", book.BookId).Exec()
+		_, err = txOrm.Raw("DELETE FROM "+escape_name(NewTemplate().TableNameWithPrefix())+" WHERE book_id = ?", book.BookId).Exec()
 		return err
 	}); err != nil {
 		return err
@@ -555,33 +476,25 @@ func (book *Book) FindForHomeToPager(pageIndex, pageSize, memberId int) (books [
 	//如果是登录用户
 	if memberId > 0 {
 		sql1 := `SELECT COUNT(*)
-FROM md_books AS book
-  LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
-  left join (select book_id,min(role_id) AS role_id
-             from (select book_id,role_id
-                   from md_team_relationship as mtr
-                     left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )
-as t group by book_id) as team on team.book_id=book.book_id
+FROM ` + siteTable("books") + ` AS book
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
+  ` + teamBookJoin() + `
 WHERE book.privately_owned = 0 or rel.role_id >=0 or team.role_id >=0`
 		err = o.Raw(sql1, memberId, memberId).QueryRow(&totalCount)
 		if err != nil {
 			return
 		}
-		sql2 := `SELECT book.*,rel1.*,mdmb.account AS create_name,mdmb.real_name FROM md_books AS book
-  LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
-  left join (select book_id,min(role_id) AS role_id
-             from (select book_id,role_id
-                   from md_team_relationship as mtr
-                     left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )
-as t group by book_id) as team on team.book_id=book.book_id
-  LEFT JOIN md_relationship AS rel1 ON rel1.book_id = book.book_id AND rel1.role_id = 0
-  LEFT JOIN md_members AS mdmb ON rel1.member_id = mdmb.member_id
+		sql2 := `SELECT book.*,rel1.*,mdmb.account AS create_name,mdmb.real_name FROM ` + siteTable("books") + ` AS book
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
+  ` + teamBookJoin() + `
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel1 ON rel1.book_id = book.book_id AND rel1.role_id = 0
+  LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel1.member_id = mdmb.member_id
 WHERE book.privately_owned = 0 or rel.role_id >=0 or team.role_id >=0 ORDER BY order_index desc,book.book_id DESC limit ? offset ?`
 
 		_, err = o.Raw(sql2, memberId, memberId, pageSize, offset).QueryRows(&books)
 
 	} else {
-		count, err1 := o.QueryTable(book.TableNameWithPrefix()).Filter("privately_owned", 0).Count()
+		count, err1 := o.QueryTable(book).Filter("privately_owned", 0).Count()
 
 		if err1 != nil {
 			err = err1
@@ -589,9 +502,9 @@ WHERE book.privately_owned = 0 or rel.role_id >=0 or team.role_id >=0 ORDER BY o
 		}
 		totalCount = int(count)
 
-		sql := `SELECT book.*,rel.*,mdmb.account AS create_name,mdmb.real_name FROM md_books AS book
-			LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
-			LEFT JOIN md_members AS mdmb ON rel.member_id = mdmb.member_id
+		sql := `SELECT book.*,rel.*,mdmb.account AS create_name,mdmb.real_name FROM ` + siteTable("books") + ` AS book
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
+			LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel.member_id = mdmb.member_id
 			WHERE book.privately_owned = 0 ORDER BY order_index DESC ,book.book_id DESC limit ? offset ?`
 
 		_, err = o.Raw(sql, pageSize, offset).QueryRows(&books)
@@ -609,27 +522,21 @@ func (book *Book) FindForLabelToPager(keyword string, pageIndex, pageSize, membe
 	//如果是登录用户
 	if memberId > 0 {
 		sql1 := `SELECT COUNT(*)
-FROM md_books AS book
-  LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
-  left join (select *
-             from (select book_id,team_member_id,role_id
-                   from md_team_relationship as mtr
-                     left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )as t group by t.role_id,t.team_member_id,t.book_id) as team on team.book_id = book.book_id
-WHERE (relationship_id > 0 OR book.privately_owned = 0 or team.team_member_id > 0) AND book.label LIKE ?`
+FROM ` + siteTable("books") + ` AS book
+  LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
+  ` + teamBookJoin() + `
+WHERE (relationship_id > 0 OR book.privately_owned = 0 or team.book_id IS NOT NULL) AND book.label LIKE ?`
 
 		err = o.Raw(sql1, memberId, memberId, keyword).QueryRow(&totalCount)
 		if err != nil {
 			return
 		}
-		sql2 := `SELECT book.*,rel1.*,mdmb.account AS create_name FROM md_books AS book
-			LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
-			left join (select * from (select book_id,team_member_id,role_id
-                   	from md_team_relationship as mtr
-					left join md_team_member as mtm on mtm.team_id=mtr.team_id and mtm.member_id=? order by role_id desc )as t group by t.role_id,t.team_member_id,t.book_id) as team 
-					on team.book_id = book.book_id
-			LEFT JOIN md_relationship AS rel1 ON rel1.book_id = book.book_id AND rel1.role_id = 0
-			LEFT JOIN md_members AS mdmb ON rel1.member_id = mdmb.member_id
-			WHERE (rel.relationship_id > 0 OR book.privately_owned = 0 or team.team_member_id > 0) 
+		sql2 := `SELECT book.*,rel1.*,mdmb.account AS create_name FROM ` + siteTable("books") + ` AS book
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.member_id = ?
+			` + teamBookJoin() + `
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel1 ON rel1.book_id = book.book_id AND rel1.role_id = 0
+			LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel1.member_id = mdmb.member_id
+			WHERE (rel.relationship_id > 0 OR book.privately_owned = 0 or team.book_id IS NOT NULL)
 			AND book.label LIKE ? ORDER BY order_index DESC ,book.book_id DESC limit ? offset ?`
 
 		_, err = o.Raw(sql2, memberId, memberId, keyword, pageSize, offset).QueryRows(&books)
@@ -637,7 +544,7 @@ WHERE (relationship_id > 0 OR book.privately_owned = 0 or team.team_member_id > 
 		return
 
 	} else {
-		count, err1 := o.QueryTable(NewBook().TableNameWithPrefix()).Filter("privately_owned", 0).Filter("label__icontains", keyword).Count()
+		count, err1 := o.QueryTable(NewBook()).Filter("privately_owned", 0).Filter("label__icontains", keyword).Count()
 
 		if err1 != nil {
 			err = err1
@@ -645,9 +552,9 @@ WHERE (relationship_id > 0 OR book.privately_owned = 0 or team.team_member_id > 
 		}
 		totalCount = int(count)
 
-		sql := `SELECT book.*,rel.*,mdmb.account AS create_name FROM md_books AS book
-			LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
-			LEFT JOIN md_members AS mdmb ON rel.member_id = mdmb.member_id
+		sql := `SELECT book.*,rel.*,mdmb.account AS create_name FROM ` + siteTable("books") + ` AS book
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
+			LEFT JOIN ` + siteTable("members") + ` AS mdmb ON rel.member_id = mdmb.member_id
 			WHERE book.privately_owned = 0 AND book.label LIKE ? ORDER BY order_index DESC ,book.book_id DESC limit ? offset ?`
 
 		_, err = o.Raw(sql, keyword, pageSize, offset).QueryRows(&books)
@@ -659,7 +566,7 @@ WHERE (relationship_id > 0 OR book.privately_owned = 0 or team.team_member_id > 
 
 // ReleaseContent 批量发布文档
 func (book *Book) ReleaseContent(bookId int, lang string) {
-	releaseQueue <- bookId
+	releaseQueue <- bookRelease{bookId, lang}
 	once.Do(func() {
 		go func() {
 			defer func() {
@@ -667,11 +574,12 @@ func (book *Book) ReleaseContent(bookId int, lang string) {
 					logs.Error("协程崩溃 ->", err)
 				}
 			}()
-			for bookId := range releaseQueue {
+			for job := range releaseQueue {
+				bookId, lang := job.id, job.lang
 				o := orm.NewOrm()
 
 				var docs []*Document
-				_, err := o.QueryTable(NewDocument().TableNameWithPrefix()).Filter("book_id", bookId).All(&docs)
+				_, err := o.QueryTable(NewDocument()).Filter("book_id", bookId).Limit(-1).All(&docs)
 
 				if err != nil {
 					logs.Error("发布失败 =>", bookId, err)
@@ -705,374 +613,6 @@ func (book *Book) ResetDocumentNumber(bookId int) {
 	}
 }
 
-// 导入zip项目
-func (book *Book) ImportBook(zipPath string, lang string) error {
-	if !filetil.FileExists(zipPath) {
-		return errors.New("文件不存在 => " + zipPath)
-	}
-
-	w := md5.New()
-	io.WriteString(w, zipPath) //将str写入到w中
-	io.WriteString(w, time.Now().String())
-	io.WriteString(w, book.BookName)
-	md5str := fmt.Sprintf("%x", w.Sum(nil)) //w.Sum(nil)将w的hash转成[]byte格式
-
-	tempPath := filepath.Join(os.TempDir(), md5str)
-
-	if err := os.MkdirAll(tempPath, 0766); err != nil {
-		logs.Error("创建导入目录出错 => ", err)
-	}
-	//如果加压缩失败
-	if err := ziptil.Unzip(zipPath, tempPath); err != nil {
-		logs.Error("CAll ziptil.Unzip error, zipPath: %s, tempPath: %s, err: %v",
-			zipPath, tempPath, err)
-		return err
-	}
-	//当导入结束后，删除临时文件
-	//defer os.RemoveAll(tempPath)
-
-	for {
-		//如果当前目录下只有一个目录，则重置根目录
-		if entries, err := ioutil.ReadDir(tempPath); err == nil && len(entries) == 1 {
-			dir := entries[0]
-			if dir.IsDir() && dir.Name() != "." && dir.Name() != ".." {
-				tempPath = filepath.Join(tempPath, dir.Name())
-				break
-			}
-
-		} else {
-			break
-		}
-	}
-
-	tempPath = strings.Replace(tempPath, "\\", "/", -1)
-
-	docMap := make(map[string]int, 0)
-
-	o := orm.NewOrm()
-
-	o.Insert(book)
-	relationship := NewRelationship()
-	relationship.BookId = book.BookId
-	relationship.RoleId = 0
-	relationship.MemberId = book.MemberId
-	relationship.Insert()
-
-	err := filepath.Walk(tempPath, func(path string, info os.FileInfo, err error) error {
-		path = strings.Replace(path, "\\", "/", -1)
-		if path == tempPath {
-			return nil
-		}
-		if !info.IsDir() {
-			ext := filepath.Ext(info.Name())
-			//如果是Markdown文件
-			if strings.EqualFold(ext, ".md") || strings.EqualFold(ext, ".markdown") {
-				logs.Info("正在处理 =>", path, info.Name())
-				doc := NewDocument()
-				doc.BookId = book.BookId
-				doc.MemberId = book.MemberId
-				docIdentify := strings.Replace(strings.TrimPrefix(path, tempPath+"/"), "/", "-", -1)
-
-				if ok, err := regexp.MatchString(`[a-z]+[a-zA-Z0-9_.\-]*$`, docIdentify); !ok || err != nil {
-					docIdentify = "import-" + docIdentify
-				}
-
-				doc.Identify = docIdentify
-				//匹配图片，如果图片语法是在代码块中，这里同样会处理
-				re := regexp.MustCompile(`!\[(.*?)\]\((.*?)\)`)
-				markdown, err := filetil.ReadFileAndIgnoreUTF8BOM(path)
-				if err != nil {
-					return err
-				}
-
-				//处理图片
-				doc.Markdown = re.ReplaceAllStringFunc(string(markdown), func(image string) string {
-
-					images := re.FindAllSubmatch([]byte(image), -1)
-					if len(images) <= 0 || len(images[0]) < 3 {
-						return image
-					}
-					originalImageUrl := string(images[0][2])
-					imageUrl := strings.Replace(string(originalImageUrl), "\\", "/", -1)
-
-					//如果是本地路径，则需要将图片复制到项目目录
-					if !strings.HasPrefix(imageUrl, "http://") &&
-						!strings.HasPrefix(imageUrl, "https://") &&
-						!strings.HasPrefix(imageUrl, "ftp://") {
-						//如果路径中存在参数
-						if l := strings.Index(imageUrl, "?"); l > 0 {
-							imageUrl = imageUrl[:l]
-						}
-
-						if strings.HasPrefix(imageUrl, "/") {
-							imageUrl = filepath.Join(tempPath, imageUrl)
-						} else if strings.HasPrefix(imageUrl, "./") {
-							imageUrl = filepath.Join(filepath.Dir(path), strings.TrimPrefix(imageUrl, "./"))
-						} else if strings.HasPrefix(imageUrl, "../") {
-							imageUrl = filepath.Join(filepath.Dir(path), imageUrl)
-						} else {
-							imageUrl = filepath.Join(filepath.Dir(path), imageUrl)
-						}
-						imageUrl = strings.Replace(imageUrl, "\\", "/", -1)
-						dstFile := filepath.Join(conf.WorkingDirectory, "uploads", time.Now().Format("200601"), strings.TrimPrefix(imageUrl, tempPath))
-
-						if filetil.FileExists(imageUrl) {
-							filetil.CopyFile(imageUrl, dstFile)
-
-							imageUrl = strings.TrimPrefix(strings.Replace(dstFile, "\\", "/", -1), strings.Replace(conf.WorkingDirectory, "\\", "/", -1))
-
-							if !strings.HasPrefix(imageUrl, "/") && !strings.HasPrefix(imageUrl, "\\") {
-								imageUrl = "/" + imageUrl
-							}
-						}
-
-					} else {
-						imageExt := cryptil.Md5Crypt(imageUrl) + filepath.Ext(imageUrl)
-
-						dstFile := filepath.Join(conf.WorkingDirectory, "uploads", time.Now().Format("200601"), imageExt)
-
-						if err := requests.DownloadAndSaveFile(imageUrl, dstFile); err == nil {
-							imageUrl = strings.TrimPrefix(strings.Replace(dstFile, "\\", "/", -1), strings.Replace(conf.WorkingDirectory, "\\", "/", -1))
-							if !strings.HasPrefix(imageUrl, "/") && !strings.HasPrefix(imageUrl, "\\") {
-								imageUrl = "/" + imageUrl
-							}
-						}
-					}
-
-					imageUrl = strings.Replace(strings.TrimSuffix(image, originalImageUrl+")")+conf.URLForWithCdnImage(imageUrl)+")", "\\", "/", -1)
-					return imageUrl
-				})
-
-				linkRegexp := regexp.MustCompile(`\[(.*?)\]\((.*?)\)`)
-
-				//处理链接
-				doc.Markdown = linkRegexp.ReplaceAllStringFunc(doc.Markdown, func(link string) string {
-					links := linkRegexp.FindAllStringSubmatch(link, -1)
-					originalLink := links[0][2]
-					var linkPath string
-					var err error
-					if strings.HasPrefix(originalLink, "<") {
-						originalLink = strings.TrimPrefix(originalLink, "<")
-					}
-					if strings.HasSuffix(originalLink, ">") {
-						originalLink = strings.TrimSuffix(originalLink, ">")
-					}
-					//如果是从根目录开始，
-					if strings.HasPrefix(originalLink, "/") {
-						linkPath, err = filepath.Abs(filepath.Join(tempPath, originalLink))
-					} else if strings.HasPrefix(originalLink, "./") {
-						linkPath, err = filepath.Abs(filepath.Join(filepath.Dir(path), originalLink[1:]))
-					} else {
-						linkPath, err = filepath.Abs(filepath.Join(filepath.Dir(path), originalLink))
-					}
-
-					if err == nil {
-						//如果本地存在该链接
-						if filetil.FileExists(linkPath) {
-							ext := filepath.Ext(linkPath)
-							//logs.Info("当前后缀 -> ",ext)
-							//如果链接是Markdown文件，则生成文档标识,否则，将目标文件复制到项目目录
-							if strings.EqualFold(ext, ".md") || strings.EqualFold(ext, ".markdown") {
-								docIdentify := strings.Replace(strings.TrimPrefix(strings.Replace(linkPath, "\\", "/", -1), tempPath+"/"), "/", "-", -1)
-								//logs.Info(originalLink, "|", linkPath, "|", docIdentify)
-								if ok, err := regexp.MatchString(`[a-z]+[a-zA-Z0-9_.\-]*$`, docIdentify); !ok || err != nil {
-									docIdentify = "import-" + docIdentify
-								}
-								docIdentify = strings.TrimSuffix(docIdentify, "-README.md")
-
-								link = strings.TrimSuffix(link, originalLink+")") + conf.URLFor("DocumentController.Read", ":key", book.Identify, ":id", docIdentify) + ")"
-
-							} else {
-								dstPath := filepath.Join(conf.WorkingDirectory, "uploads", time.Now().Format("200601"), originalLink)
-
-								filetil.CopyFile(linkPath, dstPath)
-
-								tempLink := conf.BaseUrl + strings.TrimPrefix(strings.Replace(dstPath, "\\", "/", -1), strings.Replace(conf.WorkingDirectory, "\\", "/", -1))
-
-								link = strings.TrimSuffix(link, originalLink+")") + tempLink + ")"
-
-							}
-						} else {
-							logs.Info("文件不存在 ->", linkPath)
-						}
-					}
-
-					return link
-				})
-
-				//codeRe := regexp.MustCompile("```\\w+")
-
-				//doc.Markdown = codeRe.ReplaceAllStringFunc(doc.Markdown, func(s string) string {
-				//	//logs.Info(s)
-				//	return strings.Replace(s,"```","``` ",-1)
-				//})
-
-				doc.Content = string(blackfriday.Run([]byte(doc.Markdown)))
-
-				doc.Version = time.Now().Unix()
-
-				//解析文档名称，默认使用第一个h标签为标题
-				docName := strings.TrimSuffix(info.Name(), ext)
-
-				for _, line := range strings.Split(doc.Markdown, "\n") {
-					if strings.HasPrefix(line, "#") {
-						docName = strings.TrimLeft(line, "#")
-						break
-					}
-				}
-
-				doc.DocumentName = strings.TrimSpace(docName)
-
-				parentId := 0
-
-				parentIdentify := strings.Replace(strings.Trim(strings.TrimSuffix(strings.TrimPrefix(path, tempPath), info.Name()), "/"), "/", "-", -1)
-
-				if parentIdentify != "" {
-
-					if ok, err := regexp.MatchString(`[a-z]+[a-zA-Z0-9_.\-]*$`, parentIdentify); !ok || err != nil {
-						parentIdentify = "import-" + parentIdentify
-					}
-					if id, ok := docMap[parentIdentify]; ok {
-						parentId = id
-					}
-				}
-				if strings.EqualFold(info.Name(), "README.md") {
-					logs.Info(path, "|", info.Name(), "|", parentIdentify, "|", parentId)
-				}
-				isInsert := false
-				//如果当前文件是README.md，则将内容更新到父级
-				if strings.EqualFold(info.Name(), "README.md") && parentId != 0 {
-
-					doc.DocumentId = parentId
-					//logs.Info(path,"|",parentId)
-				} else {
-					//logs.Info(path,"|",parentIdentify)
-					doc.ParentId = parentId
-					isInsert = true
-				}
-				if err := doc.InsertOrUpdate("document_name", "markdown", "content"); err != nil {
-					logs.Error(doc.DocumentId, err)
-				}
-				if isInsert {
-					docMap[docIdentify] = doc.DocumentId
-				}
-			}
-		} else {
-			//如果当前目录下存在Markdown文件，则需要创建此节点
-			if filetil.HasFileOfExt(path, []string{".md", ".markdown"}) {
-				logs.Info("正在处理 =>", path, info.Name())
-				identify := strings.Replace(strings.Trim(strings.TrimPrefix(path, tempPath), "/"), "/", "-", -1)
-				if ok, err := regexp.MatchString(`[a-z]+[a-zA-Z0-9_.\-]*$`, identify); !ok || err != nil {
-					identify = "import-" + identify
-				}
-
-				parentDoc := NewDocument()
-
-				parentDoc.MemberId = book.MemberId
-				parentDoc.BookId = book.BookId
-				parentDoc.Identify = identify
-				parentDoc.Version = time.Now().Unix()
-				parentDoc.DocumentName = "空白文档"
-
-				parentId := 0
-
-				parentIdentify := strings.TrimSuffix(identify, "-"+info.Name())
-
-				if id, ok := docMap[parentIdentify]; ok {
-					parentId = id
-				}
-
-				parentDoc.ParentId = parentId
-
-				if err := parentDoc.InsertOrUpdate(); err != nil {
-					logs.Error(err)
-				}
-
-				docMap[identify] = parentDoc.DocumentId
-				//logs.Info(path,"|",parentDoc.DocumentId,"|",identify,"|",info.Name(),"|",parentIdentify)
-			}
-		}
-
-		return nil
-	})
-
-	if err != nil {
-		logs.Error("导入项目异常 => ", err)
-		book.Description = "【项目导入存在错误：" + err.Error() + "】"
-	}
-	logs.Info("项目导入完毕 => ", book.BookName)
-	book.ReleaseContent(book.BookId, lang)
-	return err
-}
-
-// 导入docx项目
-func (book *Book) ImportWordBook(docxPath string, lang string) (err error) {
-	if !filetil.FileExists(docxPath) {
-		return errors.New("文件不存在")
-	}
-	docxPath = strings.Replace(docxPath, "\\", "/", -1)
-
-	markdown, discard, err := utils.PrepareDocx(docxPath, false)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			discard()
-		}
-	}()
-	o := orm.NewOrm()
-	if _, err := o.Insert(book); err != nil {
-		return err
-	}
-	relationship := NewRelationship()
-	relationship.BookId = book.BookId
-	relationship.RoleId = 0
-	relationship.MemberId = book.MemberId
-	err = relationship.Insert()
-	if err != nil {
-		logs.Error("插入项目与用户关联 -> ", err)
-		return err
-	}
-
-	doc := NewDocument()
-	doc.BookId = book.BookId
-	doc.MemberId = book.MemberId
-	docIdentify := strings.Replace(strings.TrimPrefix(docxPath, os.TempDir()+"/"), "/", "-", -1)
-
-	if ok, err := regexp.MatchString(`[a-z]+[a-zA-Z0-9_.\-]*$`, docIdentify); !ok || err != nil {
-		docIdentify = "import-" + docIdentify
-	}
-
-	doc.Identify = docIdentify
-
-	doc.Markdown = markdown
-	doc.Content = string(blackfriday.Run([]byte(doc.Markdown)))
-
-	// fmt.Println("===doc.Content===")
-	// fmt.Println(doc.Content)
-	// fmt.Println("==================")
-
-	doc.Version = time.Now().Unix()
-
-	var docName string
-	for _, line := range strings.Split(doc.Markdown, "\n") {
-		if strings.HasPrefix(line, "#") {
-			docName = strings.TrimLeft(line, "#")
-			break
-		}
-	}
-
-	doc.DocumentName = strings.TrimSpace(docName)
-
-	if err = doc.InsertOrUpdate("document_name", "book_id", "markdown", "content"); err != nil {
-		return err
-	}
-	logs.Info("项目导入完毕 => ", book.BookName)
-	book.ReleaseContent(book.BookId, lang)
-	return err
-}
-
 func (book *Book) FindForRoleId(bookId, memberId int) (conf.BookRole, error) {
 	o := orm.NewOrm()
 
@@ -1087,8 +627,8 @@ func (book *Book) FindForRoleId(bookId, memberId int) (conf.BookRole, error) {
 		return relationship.RoleId, nil
 	}
 	sql := `select role_id
-from md_team_relationship as mtr
-left join md_team_member as mtm using (team_id)
+from ` + siteTable("team_relationship") + ` as mtr
+left join ` + siteTable("team_member") + ` as mtm using (team_id)
 where mtr.book_id = ? and mtm.member_id = ? order by mtm.role_id asc limit 1;`
 
 	var roleId int
@@ -1136,8 +676,8 @@ func (book *Book) FindRoleIdsByBookIds(bookIds []int, memberId int) map[int]conf
 			args[i] = id
 		}
 		sql := `SELECT mtr.book_id, MIN(mtm.role_id) AS role_id
-FROM ` + conf.GetDatabasePrefix() + `team_relationship AS mtr
-LEFT JOIN ` + conf.GetDatabasePrefix() + `team_member AS mtm ON mtm.team_id = mtr.team_id AND mtm.member_id = ?
+FROM ` + escape_name(NewTeamRelationship().TableNameWithPrefix()) + ` AS mtr
+LEFT JOIN ` + escape_name(NewTeamMember().TableNameWithPrefix()) + ` AS mtm ON mtm.team_id = mtr.team_id AND mtm.member_id = ?
 WHERE mtr.book_id IN (` + strings.Join(placeholders, ",") + `) AND mtm.member_id IS NOT NULL
 GROUP BY mtr.book_id`
 		allArgs := append([]interface{}{memberId}, args...)

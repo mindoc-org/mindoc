@@ -177,11 +177,12 @@ func safeSrcset(value string) bool {
 }
 
 func renderArticle(docQuery *goquery.Document) (string, error) {
+	base := conf.SiteURL()
 	//处理外链
 	docQuery.Find("a").Each(func(i int, contentSelection *goquery.Selection) {
 		if src, ok := contentSelection.Attr("href"); ok {
 			if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
-				if conf.BaseUrl != "" && !strings.HasPrefix(src, conf.BaseUrl) {
+				if base == "" || !strings.HasPrefix(src, base) {
 					contentSelection.SetAttr("target", "_blank")
 				}
 			}

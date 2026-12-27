@@ -6,7 +6,6 @@ import (
 	"html"
 	"io"
 	"io/fs"
-	"io/ioutil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,8 +15,6 @@ import (
 	"time"
 
 	"encoding/json"
-	"net/http"
-	"regexp"
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/beego/beego/v2/client/orm"
@@ -27,7 +24,6 @@ import (
 	"github.com/mindoc-org/mindoc/conf"
 	"github.com/mindoc-org/mindoc/converter"
 	"github.com/mindoc-org/mindoc/utils"
-	"github.com/mindoc-org/mindoc/utils/cryptil"
 	"github.com/mindoc-org/mindoc/utils/filetil"
 	"github.com/mindoc-org/mindoc/utils/gopool"
 	"github.com/mindoc-org/mindoc/utils/requests"
@@ -159,7 +155,7 @@ func (m *BookResult) FindByIdentify(identify string, memberId int) (*BookResult,
 
 	doc := NewDocument()
 
-	err = o.QueryTable(doc.TableNameWithPrefix()).Filter("book_id", book.BookId).OrderBy("modify_time").One(doc)
+	err = o.QueryTable(doc).Filter("book_id", book.BookId).OrderBy("modify_time").One(doc)
 
 	if err == nil {
 		member2 := NewMember()
@@ -174,7 +170,7 @@ func (m *BookResult) FindByIdentify(identify string, memberId int) (*BookResult,
 func (m *BookResult) FindToPager(pageIndex, pageSize int) (books []*BookResult, totalCount int, err error) {
 	o := orm.NewOrm()
 
-	count, err := o.QueryTable(NewBook().TableNameWithPrefix()).Count()
+	count, err := o.QueryTable(NewBook()).Count()
 
 	if err != nil {
 		return
@@ -183,9 +179,9 @@ func (m *BookResult) FindToPager(pageIndex, pageSize int) (books []*BookResult, 
 
 	sql := `SELECT
 			book.*,rel.relationship_id,rel.role_id,m.account AS create_name,m.real_name
-		FROM md_books AS book
-			LEFT JOIN md_relationship AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
-			LEFT JOIN md_members AS m ON rel.member_id = m.member_id
+		FROM ` + siteTable("books") + ` AS book
+			LEFT JOIN ` + siteTable("relationship") + ` AS rel ON rel.book_id = book.book_id AND rel.role_id = 0
+			LEFT JOIN ` + siteTable("members") + ` AS m ON rel.member_id = m.member_id
 		ORDER BY book.order_index DESC ,book.book_id DESC  limit ? offset ?`
 
 	offset := (pageIndex - 1) * pageSize
@@ -238,7 +234,7 @@ func (m *BookResult) ToBookResult(book Book) *BookResult {
 
 	o := orm.NewOrm()
 
-	err := o.QueryTable(doc.TableNameWithPrefix()).Filter("book_id", book.BookId).OrderBy("modify_time").One(doc)
+	err := o.QueryTable(doc).Filter("book_id", book.BookId).OrderBy("modify_time").One(doc)
 
 	if err == nil {
 		member2 := NewMember()
@@ -340,18 +336,54 @@ func BackgroundConvert(bookResult *BookResult) error {
 }
 
 // 仅复制公开资源目录内的图片，避免把文档里的路径当成本地任意文件。
-func copyExportImage(src, dir string) (string, error) {
+// Match configured origins and path segments, never a request Host or a
+// hostname prefix. The resulting path still goes through OpenInRoot.
+func siteImagePath(src string) (string, bool) {
 	u, err := url.Parse(src)
-	if err != nil || u.IsAbs() || u.Host != "" {
+	if err != nil || u.User != nil || !strings.HasPrefix(u.Path, "/") {
+		return "", false
+	}
+	for _, key := range []string{"baseurl", "cdnimg"} {
+		raw := web.AppConfig.DefaultString(key, "")
+		if raw == "" {
+			continue
+		}
+		base, err := url.Parse(raw)
+		if err != nil || base.User != nil {
+			continue
+		}
+		if u.IsAbs() || u.Host != "" {
+			if (u.Scheme != "http" && u.Scheme != "https") || u.Scheme != base.Scheme || !strings.EqualFold(u.Host, base.Host) {
+				continue
+			}
+		} else if key == "cdnimg" && base.Host != "" {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(u.Path, strings.TrimRight(base.Path, "/")+"/"); ok && (strings.HasPrefix(rest, "uploads/") || strings.HasPrefix(rest, "static/")) {
+			return rest, true
+		}
+	}
+	if u.Host == "" && !u.IsAbs() && (strings.HasPrefix(u.Path, "/uploads/") || strings.HasPrefix(u.Path, "/static/")) {
+		return u.Path[1:], true
+	}
+	return "", false
+}
+
+func copyExportImage(src, dir string) (string, error) {
+	name, ok := siteImagePath(src)
+	if !ok {
 		return "", os.ErrInvalid
 	}
-	name := strings.TrimPrefix(u.Path, "/")
+	return copySiteImage(name, dir)
+}
+
+func copySiteImage(name, dir string) (string, error) {
 	root, relative, _ := strings.Cut(name, "/")
 	if (root != "uploads" && root != "static") || !fs.ValidPath(relative) ||
 		strings.Contains(relative, "\\") || !filetil.IsImageExt(relative) {
 		return "", os.ErrInvalid
 	}
-	in, err := os.OpenInRoot(filepath.Join(conf.WorkingDirectory, root), relative)
+	in, err := os.OpenInRoot(conf.AssetPath(root), relative)
 	if err != nil {
 		return "", err
 	}
@@ -382,7 +414,7 @@ func markdownImage(src, baseDir, dir string) string {
 	if err != nil {
 		return src
 	}
-	return filepath.ToSlash(rel)
+	return escapedArchivePath(rel)
 }
 
 func legacyMarkdown(release, baseDir, dir string) string {
@@ -411,50 +443,27 @@ func exportBody(release, tempOutputPath string) (string, error) {
 	}
 	doc.Find("img").Each(func(i int, contentSelection *goquery.Selection) {
 		if src, ok := contentSelection.Attr("src"); ok {
-			//var encodeString string
-			dstSrcString := "Images/" + filepath.Base(src)
-
-			//如果是本地路径则直接读取文件内容
-			if strings.HasPrefix(src, "/") {
-				dst, err := copyExportImage(src, filepath.Join(tempOutputPath, "Images"))
-				if err != nil {
-					logs.Error("复制图片失败 -> ", err, src)
-					return
-				}
-				rel, err := filepath.Rel(tempOutputPath, dst)
-				if err != nil {
-					return
-				}
-				dstSrcString = filepath.ToSlash(rel)
-
+			images := filepath.Join(tempOutputPath, "Images")
+			var dst string
+			var err error
+			if name, local := siteImagePath(src); local {
+				dst, err = copySiteImage(name, images)
+			} else if strings.HasPrefix(src, "data:image/") {
+				return
 			} else {
-				client := &http.Client{}
-				if req, err := http.NewRequest("GET", src, nil); err == nil {
-					req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_13_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/67.0.3396.99 Safari/537.36")
-					req.Header.Set("Referer", src)
-					//10秒连接超时时间
-					client.Timeout = time.Second * 100
-
-					if resp, err := client.Do(req); err == nil {
-
-						defer resp.Body.Close()
-
-						if body, err := ioutil.ReadAll(resp.Body); err == nil {
-							//encodeString = base64.StdEncoding.EncodeToString(body)
-							if err := ioutil.WriteFile(filepath.Join(tempOutputPath, dstSrcString), body, 0755); err != nil {
-								logs.Error("下载图片失败 -> ", err, src)
-								return
-							}
-						} else {
-							logs.Error("下载图片失败 -> ", err, src)
-							return
-						}
-					} else {
-						logs.Error("下载图片失败 -> ", err, src)
-						return
-					}
-				}
+				dst, err = requests.DownloadImage(src, images)
 			}
+			if err != nil {
+				// Do not pass an unresolved URL to the converter.
+				contentSelection.RemoveAttr("src")
+				return
+			}
+			rel, err := filepath.Rel(tempOutputPath, dst)
+			if err != nil {
+				contentSelection.RemoveAttr("src")
+				return
+			}
+			dstSrcString := escapedArchivePath(rel)
 			contentSelection.SetAttr("src", dstSrcString)
 		}
 	})
@@ -581,7 +590,7 @@ func (m *BookResult) convert(job *exportJob) (ConvertBookResult, error) {
 			return convertBookResult, fmt.Errorf("处理导出文档 %d: %w", item.DocumentId, err)
 		}
 		var buf bytes.Buffer
-		if err := web.ExecuteViewPathTemplate(&buf, "document/export.tpl", viewPath, map[string]interface{}{"Model": m, "Lists": item, "BaseUrl": conf.BaseUrl}); err != nil {
+		if err := web.ExecuteViewPathTemplate(&buf, "document/export.tpl", viewPath, map[string]interface{}{"Model": m, "Lists": item, "BaseUrl": conf.SiteURL()}); err != nil {
 			return convertBookResult, err
 		}
 		if err := os.WriteFile(fpath, buf.Bytes(), 0644); err != nil {
@@ -589,24 +598,24 @@ func (m *BookResult) convert(job *exportJob) (ConvertBookResult, error) {
 		}
 	}
 
-	if err := filetil.CopyFile(filepath.Join(conf.WorkingDirectory, "static", "css", "kancloud.css"), filepath.Join(tempOutputPath, "styles", "css", "kancloud.css")); err != nil {
+	if err := filetil.CopyFile(conf.AssetPath("static", "css", "kancloud.css"), filepath.Join(tempOutputPath, "styles", "css", "kancloud.css")); err != nil {
 		logs.Error("复制CSS样式出错 -> static/css/kancloud.css", err)
 	}
-	if err := filetil.CopyFile(filepath.Join(conf.WorkingDirectory, "static", "css", "export.css"), filepath.Join(tempOutputPath, "styles", "css", "export.css")); err != nil {
+	if err := filetil.CopyFile(conf.AssetPath("static", "css", "export.css"), filepath.Join(tempOutputPath, "styles", "css", "export.css")); err != nil {
 		logs.Error("复制CSS样式出错 -> static/css/export.css", err)
 	}
-	if err := filetil.CopyFile(filepath.Join(conf.WorkingDirectory, "static", "editor.md", "css", "editormd.preview.css"), filepath.Join(tempOutputPath, "styles", "editor.md", "css", "editormd.preview.css")); err != nil {
+	if err := filetil.CopyFile(conf.AssetPath("static", "editor.md", "css", "editormd.preview.css"), filepath.Join(tempOutputPath, "styles", "editor.md", "css", "editormd.preview.css")); err != nil {
 		logs.Error("复制CSS样式出错 -> static/editor.md/css/editormd.preview.css", err)
 	}
 
-	if err := filetil.CopyFile(filepath.Join(conf.WorkingDirectory, "static", "css", "markdown.preview.css"), filepath.Join(tempOutputPath, "styles", "css", "markdown.preview.css")); err != nil {
+	if err := filetil.CopyFile(conf.AssetPath("static", "css", "markdown.preview.css"), filepath.Join(tempOutputPath, "styles", "css", "markdown.preview.css")); err != nil {
 		logs.Error("复制CSS样式出错 -> static/css/markdown.preview.css", err)
 	}
-	if err := filetil.CopyFile(filepath.Join(conf.WorkingDirectory, "static", "editor.md", "lib", "highlight", "styles", "github.css"), filepath.Join(tempOutputPath, "styles", "css", "github.css")); err != nil {
+	if err := filetil.CopyFile(conf.AssetPath("static", "editor.md", "lib", "highlight", "styles", "github.css"), filepath.Join(tempOutputPath, "styles", "css", "github.css")); err != nil {
 		logs.Error("复制CSS样式出错 -> static/editor.md/lib/highlight/styles/github.css", err)
 	}
 
-	if err := filetil.CopyDir(filepath.Join(conf.WorkingDirectory, "static", "font-awesome"), filepath.Join(tempOutputPath, "styles", "font-awesome")); err != nil {
+	if err := filetil.CopyDir(conf.AssetPath("static", "font-awesome"), filepath.Join(tempOutputPath, "styles", "font-awesome")); err != nil {
 		logs.Error("复制CSS样式出错 -> static/font-awesome", err)
 	}
 
@@ -640,13 +649,13 @@ func (m *BookResult) convert(job *exportJob) (ConvertBookResult, error) {
 }
 
 // 导出Markdown原始文件
-func (m *BookResult) ExportMarkdown(dir string, withDrafts bool) (string, error) {
+func (m *BookResult) ExportMarkdown(dir string, withDrafts bool, baseURL string) (string, error) {
 	outputPath := filepath.Join(dir, "book.zip")
 	tempOutputPath := filepath.Join(dir, "markdown")
 
-	bookUrl := conf.URLFor("DocumentController.Index", ":key", m.Identify) + "/"
+	bookUrl := baseURL + web.URLFor("DocumentController.Index", ":key", m.Identify) + "/"
 
-	err := exportMarkdown(tempOutputPath, 0, m.BookId, tempOutputPath, bookUrl, withDrafts)
+	err := exportMarkdown(m.BookId, tempOutputPath, bookUrl, withDrafts)
 
 	if err != nil {
 		return "", err
@@ -659,179 +668,153 @@ func (m *BookResult) ExportMarkdown(dir string, withDrafts bool) (string, error)
 	return outputPath, nil
 }
 
-// 递归导出Markdown文档
-func exportMarkdown(p string, parentId int, bookId int, baseDir string, bookUrl string, withDrafts bool) error {
-	o := orm.NewOrm()
+// Allocate the final filesystem names before writing any links. A leaf
+// "guide" and "guide.md" have distinct identifiers but the same default path.
+func archivePaths(docs []*Document) (map[int]string, map[string]int) {
+	children := make(map[int][]*Document)
+	byName := make(map[string]int)
+	for _, doc := range docs {
+		children[doc.ParentId] = append(children[doc.ParentId], doc)
+		if doc.Identify != "" {
+			byName[doc.Identify] = doc.DocumentId
+		}
+	}
+	paths := make(map[int]string)
+	var visit func(int, string)
+	visit = func(parent int, dir string) {
+		used := map[string]bool{}
+		if parent == 0 {
+			used["uploads"], used["static"] = true, true
+		} else {
+			used["readme.md"] = true
+		}
+		for _, doc := range children[parent] {
+			id := doc.DocumentId
+			folder := len(children[id]) > 0
+			name := doc.Identify
+			if name == "" && !folder {
+				name = strings.TrimSpace(doc.DocumentName)
+			}
+			if !filepath.IsLocal(name) || strings.ContainsAny(name, "/\\") || name == "." || strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
+				name = strconv.Itoa(id)
+			}
+			ext := ""
+			if !folder {
+				ext = ".md"
+				if doc.Identify != "" && (strings.HasSuffix(name, ".md") || strings.HasSuffix(name, ".markdown")) {
+					ext = filepath.Ext(name)
+					name = strings.TrimSuffix(name, ext)
+				}
+			}
+			candidate := name + ext
+			for n := 1; used[strings.ToLower(candidate)]; n++ {
+				candidate = name + "-" + strconv.Itoa(id)
+				if n > 1 {
+					candidate += "-" + strconv.Itoa(n)
+				}
+				candidate += ext
+			}
+			used[strings.ToLower(candidate)] = true
+			path := filepath.Join(dir, candidate)
+			if folder {
+				paths[id] = filepath.Join(path, "README.md")
+				visit(id, path)
+			} else {
+				paths[id] = path
+			}
+		}
+	}
+	visit(0, "")
+	return paths, byName
+}
 
-	var docs []*Document
-
-	_, err := o.QueryTable(NewDocument().TableNameWithPrefix()).Filter("book_id", bookId).Filter("parent_id", parentId).All(&docs)
-
+func exportMarkdown(bookId int, baseDir, bookUrl string, withDrafts bool) error {
+	site, err := url.Parse(bookUrl)
 	if err != nil {
-		logs.Error("导出Markdown失败->", err)
 		return err
 	}
+	o := orm.NewOrm()
+	var docs []*Document
+	_, err = o.QueryTable(NewDocument()).Filter("book_id", bookId).OrderBy("document_id").Limit(-1).
+		All(&docs, "document_id", "identify", "parent_id", "document_name")
+	if err != nil {
+		return err
+	}
+	paths, byName := archivePaths(docs)
+	cols := []string{"published_markdown", "release"}
+	if withDrafts {
+		cols = []string{"markdown"}
+	}
 	for _, doc := range docs {
-		//获取当前文档的子文档数量，如果数量不为0，则将当前文档命名为READMD.md并设置成目录。
-		subDocCount, err := o.QueryTable(NewDocument().TableNameWithPrefix()).Filter("parent_id", doc.DocumentId).Count()
-
-		if err != nil {
-			logs.Error("导出Markdown失败->", err)
-			return err
+		path := paths[doc.DocumentId]
+		if path == "" {
+			continue
 		}
-
-		var docPath string
-
-		if subDocCount > 0 {
-			if doc.Identify != "" {
-				docPath = filepath.Join(p, doc.Identify, "README.md")
-			} else {
-				docPath = filepath.Join(p, strconv.Itoa(doc.DocumentId), "README.md")
-			}
-		} else {
-			if doc.Identify != "" {
-				if strings.HasSuffix(doc.Identify, ".md") || strings.HasSuffix(doc.Identify, ".markdown") {
-					docPath = filepath.Join(p, doc.Identify)
-				} else {
-					docPath = filepath.Join(p, doc.Identify+".md")
-				}
-			} else {
-				docPath = filepath.Join(p, strings.TrimSpace(doc.DocumentName)+".md")
-			}
-		}
+		docPath := filepath.Join(baseDir, path)
 		dirPath := filepath.Dir(docPath)
-
-		if rel, err := filepath.Rel(baseDir, docPath); err != nil || !filepath.IsLocal(rel) {
-			return os.ErrInvalid
+		var body Document
+		if err := o.QueryTable(NewDocument()).Filter("book_id", bookId).Filter("document_id", doc.DocumentId).One(&body, cols...); err != nil {
+			return err
 		}
 		if err := os.MkdirAll(dirPath, 0700); err != nil {
 			return err
 		}
-		markdown := doc.PublishedMarkdown
-		legacy := !withDrafts && markdown == "" && doc.Release != ""
+		markdown := body.PublishedMarkdown
+		legacy := !withDrafts && markdown == "" && body.Release != ""
 		if withDrafts {
-			markdown = doc.Markdown
+			markdown = body.Markdown
 		} else if legacy {
 			// 旧版本没有发布源文快照，使用 Markdown 兼容的已发布 HTML。
-			markdown = legacyMarkdown(doc.Release, baseDir, dirPath)
+			markdown = legacyMarkdown(body.Release, baseDir, dirPath)
 		}
 		//如果当前文档不为空
 		if strings.TrimSpace(markdown) == "" {
 			markdown = "# " + doc.DocumentName + "\n"
 		} else if !legacy {
-			re := regexp.MustCompile(`!\[(.*?)\]\((.*?)\)`)
-
-			//处理文档中图片
-			markdown = re.ReplaceAllStringFunc(markdown, func(image string) string {
-				images := re.FindAllSubmatch([]byte(image), -1)
-				if len(images) <= 0 || len(images[0]) < 3 {
-					return image
+			markdown = rewriteArchiveLinks(markdown, func(image bool, original string) string {
+				if image {
+					return markdownImage(original, baseDir, dirPath)
 				}
-				originalImageUrl := string(images[0][2])
-				imageUrl := strings.Replace(string(originalImageUrl), "\\", "/", -1)
-
-				//如果是本地路径，则需要将图片复制到项目目录
-				if strings.HasPrefix(imageUrl, "http://") || strings.HasPrefix(imageUrl, "https://") {
-					imageExt := cryptil.Md5Crypt(imageUrl) + filepath.Ext(imageUrl)
-
-					dstFile := filepath.Join(baseDir, "uploads", time.Now().Format("200601"), imageExt)
-
-					if err := requests.DownloadAndSaveFile(imageUrl, dstFile); err == nil {
-						imageUrl = strings.TrimPrefix(strings.Replace(dstFile, "\\", "/", -1), strings.Replace(baseDir, "\\", "/", -1))
-						if !strings.HasPrefix(imageUrl, "/") && !strings.HasPrefix(imageUrl, "\\") {
-							imageUrl = "/" + imageUrl
-						}
-					}
-				} else if strings.HasPrefix(imageUrl, "/") {
-					imageUrl = markdownImage(imageUrl, baseDir, dirPath)
-				}
-
-				imageUrl = strings.Replace(strings.TrimSuffix(image, originalImageUrl+")")+imageUrl+")", "\\", "/", -1)
-
-				return imageUrl
-			})
-
-			linkRe := regexp.MustCompile(`\[(.*?)\]\((.*?)\)`)
-
-			markdown = linkRe.ReplaceAllStringFunc(markdown, func(link string) string {
-				links := linkRe.FindAllStringSubmatch(link, -1)
-				if len(links) > 0 && len(links[0]) >= 3 {
-					originalLink := links[0][2]
-
-					//如果当前链接位于当前项目内
-					if strings.HasPrefix(originalLink, bookUrl) {
-						docIdentify := strings.TrimSpace(strings.TrimPrefix(originalLink, bookUrl))
-						tempDoc := NewDocument()
-						if id, err := strconv.Atoi(docIdentify); err == nil && id > 0 {
-							err := o.QueryTable(NewDocument().TableNameWithPrefix()).Filter("document_id", id).One(tempDoc, "identify", "parent_id", "document_id")
-							if err != nil {
-								logs.Error(err)
-								return link
-							}
-						} else {
-							err := o.QueryTable(NewDocument().TableNameWithPrefix()).Filter("identify", docIdentify).One(tempDoc, "identify", "parent_id", "document_id")
-							if err != nil {
-								logs.Error(err)
-								return link
-							}
-						}
-						tempLink := recursiveJoinDocumentIdentify(tempDoc.ParentId, "") + strings.TrimPrefix(originalLink, bookUrl)
-
-						if !strings.HasSuffix(tempLink, ".md") && !strings.HasSuffix(doc.Identify, ".markdown") {
-							tempLink = tempLink + ".md"
-						}
-						relative := strings.TrimPrefix(strings.Replace(p, "\\", "/", -1), strings.Replace(baseDir, "\\", "/", -1))
-						repeat := 0
-						if relative != "" {
-							relative = strings.TrimSuffix(strings.TrimPrefix(relative, "/"), "/")
-							repeat = strings.Count(relative, "/") + 1
-						}
-						logs.Info(repeat, "|", relative, "|", p, "|", baseDir)
-						tempLink = strings.Repeat("../", repeat) + tempLink
-
-						link = strings.TrimSuffix(link, originalLink+")") + tempLink + ")"
+				// 同时识别旧版导入时的绝对地址和新版的站内路径。
+				target, ok := strings.CutPrefix(original, bookUrl)
+				if !ok {
+					target, ok = strings.CutPrefix(original, site.EscapedPath())
+					if !ok {
+						return original
 					}
 				}
-
-				return link
-
+				u, err := url.Parse(target)
+				if err != nil || u.Path == "" || u.IsAbs() || u.Host != "" {
+					return original
+				}
+				id, err := strconv.Atoi(u.Path)
+				if err != nil || id <= 0 {
+					id = byName[u.Path]
+				}
+				if paths[id] == "" {
+					return original
+				}
+				rel, err := filepath.Rel(dirPath, filepath.Join(baseDir, paths[id]))
+				if err != nil {
+					return original
+				}
+				return escapedArchivePath(rel) + archiveURLSuffix(u)
 			})
 		}
-		if err := ioutil.WriteFile(docPath, []byte(markdown), 0644); err != nil {
-			logs.Error("导出Markdown失败->", err)
+		// Even on filesystems with additional name equivalences, never
+		// silently replace a document already written to this archive.
+		f, err := os.OpenFile(docPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		if err != nil {
 			return err
 		}
-
-		if subDocCount > 0 {
-			if err = exportMarkdown(dirPath, doc.DocumentId, bookId, baseDir, bookUrl, withDrafts); err != nil {
-				return err
-			}
+		_, err = f.WriteString(markdown)
+		if closeErr := f.Close(); err != nil {
+			return err
+		} else if closeErr != nil {
+			return closeErr
 		}
 	}
 	return nil
-}
-
-func recursiveJoinDocumentIdentify(parentDocId int, identify string) string {
-	o := orm.NewOrm()
-
-	doc := NewDocument()
-
-	err := o.QueryTable(NewDocument().TableNameWithPrefix()).Filter("document_id", parentDocId).One(doc, "identify", "parent_id", "document_id")
-
-	if err != nil {
-		logs.Error(err)
-		return identify
-	}
-
-	if doc.Identify == "" {
-		identify = strconv.Itoa(doc.DocumentId) + "/" + identify
-	} else {
-		identify = doc.Identify + "/" + identify
-	}
-	if doc.ParentId > 0 {
-		identify = recursiveJoinDocumentIdentify(doc.ParentId, identify)
-	}
-	return identify
 }
 
 // 查询项目的第一篇文档
@@ -841,7 +824,7 @@ func (m *BookResult) FindFirstDocumentByBookId(bookId int) (*Document, error) {
 
 	doc := NewDocument()
 
-	err := o.QueryTable(doc.TableNameWithPrefix()).Filter("book_id", bookId).Filter("parent_id", 0).OrderBy("order_sort").One(doc)
+	err := o.QueryTable(doc).Filter("book_id", bookId).Filter("parent_id", 0).OrderBy("order_sort").One(doc)
 
 	return doc, err
 }

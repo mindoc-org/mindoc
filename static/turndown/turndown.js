@@ -230,10 +230,8 @@ var TurndownService = (function () {
         },
 
         replacement: function (content, node) {
-            var href = node.getAttribute('href');
-            if (href) href = href.replace(/([()])/g, '\\$1');
-            var title = cleanAttribute(node.getAttribute('title'));
-            if (title) title = ' "' + title.replace(/"/g, '\\"') + '"';
+            var href = linkDestination(node.getAttribute('href'));
+            var title = linkTitle(node);
             return '[' + content + '](' + href + title + ')'
         }
     };
@@ -248,9 +246,8 @@ var TurndownService = (function () {
         },
 
         replacement: function (content, node, options) {
-            var href = node.getAttribute('href');
-            var title = cleanAttribute(node.getAttribute('title'));
-            if (title) title = ' "' + title + '"';
+            var href = linkDestination(node.getAttribute('href'));
+            var title = linkTitle(node);
             var replacement;
             var reference;
 
@@ -328,16 +325,24 @@ var TurndownService = (function () {
         filter: 'img',
 
         replacement: function (content, node) {
-            var alt = cleanAttribute(node.getAttribute('alt'));
-            var src = node.getAttribute('src') || '';
-            var title = cleanAttribute(node.getAttribute('title'));
-            var titlePart = title ? ' "' + title + '"' : '';
-            return src ? '![' + alt + ']' + '(' + src + titlePart + ')' : ''
+            var alt = (node.getAttribute('alt') || '').replace(/[\r\n]+/g, ' ').replace(/[\\[\]]/g, '\\$&');
+            var src = linkDestination(node.getAttribute('src') || '');
+            return src ? '![' + alt + '](' + src + linkTitle(node) + ')' : ''
         }
     };
 
-    function cleanAttribute (attribute) {
-        return attribute ? attribute.replace(/(\n+\s*)+/g, '\n') : ''
+    // Escape literal backslashes along with Markdown delimiters in a single pass.
+    function linkDestination (value) {
+        return value.replace(/[\u0000-\u0020<>"\\()]/g, function (ch) {
+            if (ch === '\\') return '%5C'
+            if (ch === '(' || ch === ')') return '\\' + ch
+            return encodeURIComponent(ch)
+        })
+    }
+
+    function linkTitle (node) {
+        var title = (node.getAttribute('title') || '').replace(/[\r\n]+/g, ' ');
+        return title ? ' "' + title.replace(/["\\]/g, '\\$&') + '"' : ''
     }
 
     /**

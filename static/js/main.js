@@ -1,5 +1,5 @@
 (function () {
-    $("[data-toggle='tooltip']").tooltip();
+    $("[data-toggle='tooltip']").tooltip({html: false});
 })();
 
 function showError($msg,$id) {

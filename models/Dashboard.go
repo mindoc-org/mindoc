@@ -17,20 +17,20 @@ func NewDashboard() *Dashboard {
 func (m *Dashboard) Query() *Dashboard {
 	o := orm.NewOrm()
 
-	book_number, _ := o.QueryTable(NewBook().TableNameWithPrefix()).Count()
+	book_number, _ := o.QueryTable(NewBook()).Count()
 
 	m.BookNumber = book_number
 
-	document_count, _ := o.QueryTable(NewDocument().TableNameWithPrefix()).Count()
+	document_count, _ := o.QueryTable(NewDocument()).Count()
 	m.DocumentNumber = document_count
 
-	member_number, _ := o.QueryTable(NewMember().TableNameWithPrefix()).Count()
+	member_number, _ := o.QueryTable(NewMember()).Count()
 	m.MemberNumber = member_number
 
-	//comment_number,_ := o.QueryTable(NewComment().TableNameWithPrefix()).Count()
+	//comment_number,_ := o.QueryTable(NewComment()).Count()
 	m.CommentNumber = 0
 
-	attachment_number, _ := o.QueryTable(NewAttachment().TableNameWithPrefix()).Count()
+	attachment_number, _ := o.QueryTable(NewAttachment()).Count()
 
 	m.AttachmentNumber = attachment_number
 
