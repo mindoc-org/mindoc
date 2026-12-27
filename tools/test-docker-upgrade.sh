@@ -5,9 +5,13 @@ image=${1:?pass the MinDoc image tag}
 # Exercise the bundled converter on the actual CPU, including its native libraries.
 docker run --rm --network none --user 10001:10001 --entrypoint /bin/bash "$image" -ec '
     export HOME=/tmp
+    LD_LIBRARY_PATH=/opt/calibre/lib ldd /opt/calibre/lib/libQt6WebEngineCore.so.6 > /tmp/pdf-libs
+    if grep "not found" /tmp/pdf-libs; then exit 1; fi
     echo "<html><body>中文文档</body></html>" >/tmp/book.html
     ebook-convert /tmp/book.html /tmp/book.epub
-    test -s /tmp/book.epub'
+    test -s /tmp/book.epub
+    ebook-convert /tmp/book.epub /tmp/book.pdf
+    test -s /tmp/book.pdf'
 
 mounts=()
 for dir in conf static views runtime database uploads; do

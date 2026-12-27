@@ -22,5 +22,27 @@ def check(report, arch):
         raise ValueError(f"fixable HIGH/CRITICAL findings: {blocking}")
 
 
+def check_calibre(report, version, helper_present):
+    # Ubuntu's CVE-2011-4124/4125/4126 records all name devices/linux_mount_helper.c.
+    # CPE matches do not establish that this optional setuid helper is installed.
+    blocking = []
+    for match in report["matches"]:
+        vuln, package = match["vulnerability"], match["artifact"]
+        cve = vuln["id"]
+        print(cve, vuln["severity"], package["name"], package["version"])
+        if (cve in {"CVE-2011-4124", "CVE-2011-4125", "CVE-2011-4126"}
+                and package["name"] == "calibre" and package["version"] == version == "9.21.0"
+                and not helper_present):
+            print(cve, "not affected: no mount helper or setuid executable in /opt/calibre")
+        elif vuln["severity"].lower() in {"high", "critical"}:
+            blocking.append(cve)
+    if blocking:
+        raise ValueError(f"Calibre findings: {blocking}")
+
+
 if __name__ == "__main__":
-    check(json.loads(Path(sys.argv[1]).read_text()), sys.argv[2])
+    report = json.loads(Path(sys.argv[1]).read_text())
+    if len(sys.argv) == 3:
+        check(report, sys.argv[2])
+    else:
+        check_calibre(report, sys.argv[2], bool(sys.argv[3]))

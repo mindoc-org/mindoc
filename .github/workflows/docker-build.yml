@@ -80,8 +80,12 @@ jobs:
           tar -xzf grype.tar.gz grype
           version=$(docker run --rm --network none --entrypoint ebook-convert "$IMAGE" --version)
           [[ "$version" =~ calibre[[:space:]]([0-9]+\.[0-9]+\.[0-9]+)\) ]]
+          calibre=${BASH_REMATCH[1]}
           echo "Checking $version"
-          ./grype "cpe:2.3:a:calibre-ebook:calibre:${BASH_REMATCH[1]}:*:*:*:*:*:*:*" --fail-on high
+          helper=$(docker run --rm --network none --entrypoint find "$IMAGE" /opt/calibre \
+            \( -iname '*mount*helper*' -o -perm /6000 \) -print)
+          ./grype "cpe:2.3:a:calibre-ebook:calibre:$calibre:*:*:*:*:*:*:*" -o json > calibre.json
+          python3 "$GITHUB_WORKSPACE/tools/check-image-scan.py" calibre.json "$calibre" "$helper"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: docker-${{ matrix.arch }}

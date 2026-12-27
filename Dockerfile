@@ -31,7 +31,7 @@ RUN export DEBIAN_FRONTEND=noninteractive && \
     apt-get install -y --no-install-recommends \
       ca-certificates tzdata fonts-wqy-microhei fonts-wqy-zenhei locales language-pack-zh-hans-base \
       libglx0 libegl1 libnss3 libxcomposite1 libxkbcommon-x11-0 libxdamage1 libxrandr2 libopengl0 \
-      libxtst6 libasound2t64 libxkbfile1 libxcb-cursor0 libgbm1 libxkbcommon0 libstdc++6 && \
+      libxfixes3 libdbus-1-3 libxtst6 libasound2t64 libxkbfile1 libxcb-cursor0 libgbm1 libxkbcommon0 libstdc++6 && \
     ln -snf "/usr/share/zoneinfo/$TZ" /etc/localtime && echo "$TZ" > /etc/timezone && \
     locale-gen zh_CN.UTF-8 && rm -rf /var/lib/apt/lists/*
 
