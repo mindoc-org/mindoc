@@ -58,6 +58,10 @@ jobs:
           MINDOC_TEST_V230_BINARY: ${{ github.workspace }}/.ci/v230/v230.exe
         run: go test -mod=readonly -count=1 -skip '^TestSend$' ./...
 
+      - name: Race-check concurrent ebook exports
+        if: runner.os == 'Linux'
+        run: go test -mod=readonly -race -count=3 ./converter
+
       - name: Check Go vulnerabilities
         if: runner.os == 'Linux'
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

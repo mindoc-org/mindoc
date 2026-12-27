@@ -212,9 +212,25 @@ docker pull "ghcr.io/mindoc-org/mindoc:$(cat VERSION)"
 
 ### 镜像发布与验收
 
-PR 只在原生 amd64、arm64 环境构建和验证，不推送镜像。CI 检查全新安装、只读根目录、非 root 用户、自定义文件、v2.3.0 数据库升级及连续三次重启，并使用 Trivy 扫描两份镜像。已提供修复版本的高危、严重漏洞会阻止镜像发布。
+PR 在原生 amd64、arm64 环境构建和验证，使用本地目录演练发布，不推送镜像。CI 覆盖全新安装、非 root 只读部署、自定义文件、v2.3.0 非默认数据库升级及连续三次重启。每次启动都通过 HTTP 登录并检查旧草稿、Markdown ZIP 和 EPUB、PDF、MOBI、DOCX 下载。
 
-正式版本标签通过现有 Release 校验后启动构建。GitHub Release 发布成功且两个架构均通过验证后，才将同一批镜像组合为多架构清单，推送版本标签，当前最新正式版同时更新 `latest`。首次发布后维护者需确认 GHCR 包的可见性为 Public，匿名用户才能直接拉取。
+Trivy 必须识别 Ubuntu 软件包和当前架构的 MinDoc 二进制文件，有可修复的高危或严重漏洞会阻止推送。独立安装的 Calibre 按实际版本用 Grype 检查已知漏洞，高危或严重结果会阻止推送。
+
+正式版本标签通过现有 Release 校验后启动构建。GitHub Release 发布成功且两个架构均通过验证后，才将同一批镜像组合为多架构清单，推送版本标签，当前最新正式版同时更新 `latest`。版本标签及 `latest` 的写入串行执行。首次发布后维护者需确认 GHCR 包的可见性为 Public，匿名用户才能直接拉取。
+
+如果只有镜像发布失败，30 天内优先重跑失败的任务，复用正式版归档。归档不可用时，可对包含此流程且已有正式 Release 的标签执行 `gh workflow run release.yml --ref <正式版本标签>`，从对应源码重新构建、扫描、验证并补发镜像。手动补发不会重建 GitHub Release 或再次上传二进制包。
+
+### Docker 导出与字体
+
+只读根目录部署需保证 `/mindoc/runtime` 可写。容器在系统临时目录或用户主目录不可写时使用该卷中的私有目录。旧配置显式指定的 `TMPDIR` 需保持可写。使用 Compose 示例时，启用电子书导出需设置 `MINDOC_ENABLE_EXPORT=true`。
+
+镜像内置文泉驿中文字体，不再分发宋体。依赖 SimSun 的自定义模板可能出现换行和分页变化。如持有相应使用授权，请将宿主机的字体只读挂载到容器，例如把以下条目追加到原有 `volumes` 列表，保留所有原有数据卷。
+
+```yaml
+- /path/to/simsun.ttc:/usr/local/share/fonts/simsun.ttc:ro
+```
+
+### 常用环境变量
 
 在启动镜像时需要提供如下的常用环境变量(全部支持的环境变量请参考: [`conf/app.conf.example`](https://github.com/mindoc-org/mindoc/blob/master/conf/app.conf.example))：
 ```ini

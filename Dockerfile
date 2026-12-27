@@ -7,16 +7,14 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG TAG
-ARG TARGETARCH
-RUN TAG="${TAG:-$(cat VERSION)}" && \
-    CGO_ENABLED=1 go build -mod=readonly -tags mindoc_release -o "/out/mindoc_linux_$TARGETARCH" \
+RUN arch=$(go env GOARCH) && TAG="${TAG:-$(cat VERSION)}" && \
+    CGO_ENABLED=1 go build -mod=readonly -tags mindoc_release -o "/out/mindoc_linux_$arch" \
       -ldflags "-w -s -X github.com/mindoc-org/mindoc/conf.VERSION=$TAG" .
 
 FROM toolchain AS calibre
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils && rm -rf /var/lib/apt/lists/*
-ARG TARGETARCH
 RUN set -eu; \
-    case "$TARGETARCH" in \
+    case "$(dpkg --print-architecture)" in \
       amd64) arch=x86_64; sha=170e9d92f522a9fa0f9d4f66598d0431ebf5fed81c4874131117d132f2d470de ;; \
       arm64) arch=arm64; sha=903d7b97ae6eadb3a052139f12aac5747a2f20a28a0cf5a4c1eb106a1a46c4ba ;; \
       *) exit 1 ;; \
@@ -48,10 +46,9 @@ COPY lib/jieba /mindoc/lib/jieba
 COPY lib/time/zoneinfo.zip /mindoc/lib/time/zoneinfo.zip
 COPY conf/app.conf.example /mindoc/__default_assets__/conf/app.conf.example
 COPY LICENSE.md /mindoc/
-COPY --chmod=755 start.sh /mindoc/
+COPY start.sh /mindoc/
 COPY --from=build /out/ /mindoc/
-ARG TARGETARCH
-RUN ln -s "mindoc_linux_$TARGETARCH" mindoc && test -x ./mindoc
+RUN chmod 755 start.sh && ln -s "mindoc_linux_$(dpkg --print-architecture)" mindoc && test -x ./mindoc
 
 VOLUME ["/mindoc/conf","/mindoc/static","/mindoc/views","/mindoc/uploads","/mindoc/runtime","/mindoc/database"]
 EXPOSE 8181/tcp

@@ -3,80 +3,16 @@ name: Docker
 on:
   pull_request:
     branches: [master]
-  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  image:
-    name: Docker linux/${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-            trivy: 64bit
-            sha256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-            trivy: ARM64
-            sha256: fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
-    env:
-      IMAGE: localhost/mindoc:${{ matrix.arch }}
-      ARCH: ${{ matrix.arch }}
-      DOCKER_BUILD_RECORD_UPLOAD: 'false'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build native image
-        id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/${{ matrix.arch }}
-          tags: ${{ env.IMAGE }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          outputs: type=docker,dest=${{ runner.temp }}/${{ matrix.arch }}.tar
-          cache-from: type=gha,scope=mindoc-${{ matrix.arch }}
-          cache-to: type=gha,scope=mindoc-${{ matrix.arch }},mode=max
-      - name: Verify installation, v2.3.0 upgrade and restarts
-        run: |
-          docker load --input "$RUNNER_TEMP/$ARCH.tar"
-          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/$ARCH"
-          bash tools/test-docker-upgrade.sh "$IMAGE"
-      - name: Scan image with Trivy
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        env:
-          PLATFORM: ${{ matrix.trivy }}
-          SHA256: ${{ matrix.sha256 }}
-        working-directory: ${{ runner.temp }}
-        run: |
-          curl -fsSL --retry 3 -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-$PLATFORM.tar.gz"
-          echo "$SHA256  trivy.tar.gz" | sha256sum -c -
-          tar -xzf trivy.tar.gz trivy
-          ./trivy image --input "$ARCH.tar" --scanners vuln --no-progress \
-            --severity HIGH,CRITICAL --format json --output scan.json
-          ./trivy convert --format table scan.json
-          jq -e '[.Results[]?.Vulnerabilities[]? | select(.FixedVersion != null and .FixedVersion != "")] | length == 0' scan.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: docker-${{ matrix.arch }}
-          path: ${{ runner.temp }}/${{ matrix.arch }}.tar
-          compression-level: 1
-          retention-days: 1
-          if-no-files-found: error
+  images:
+    uses: ./.github/workflows/docker-build.yml
 
   verify-manifest:
-    if: github.event_name == 'pull_request'
-    needs: image
+    needs: images
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,7 +23,9 @@ jobs:
           pattern: docker-*
           path: images
           merge-multiple: true
-      - name: Verify both platforms without registry access
+      - name: Rehearse version and latest using local directories only
         run: |
           bash tools/docker-manifest.sh
-          podman manifest push --all mindoc-release "dir:$RUNNER_TEMP/manifest"
+          bash tools/test-docker-publish.sh
+      - name: Reject incomplete scans
+        run: python3 tools/test-image-scan.py
