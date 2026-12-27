@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"database/sql"
+	"encoding/gob"
 	"encoding/json"
 	"io"
 	"net"
@@ -17,6 +18,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/beego/beego/v2/server/web/session"
+	"github.com/mindoc-org/mindoc/conf"
+	"github.com/mindoc-org/mindoc/models"
+	"github.com/mindoc-org/mindoc/utils"
 )
 
 // Fixtures come from a clean v2.3.0 (9f5f454) release installation.
@@ -55,6 +61,23 @@ func testV230Startup(t *testing.T, binary, prefix string) {
 	if prefix != "md_" {
 		legacy = ""
 	} // v2.3.0 cannot log in with mixed-case table names.
+	var sessionPath string
+	var oldPassword string
+	readOldSession := func() {
+		t.Helper()
+		data, err := os.ReadFile(sessionPath)
+		if err != nil {
+			t.Fatalf("v2.3.0 file session unavailable, missing=%t", os.IsNotExist(err))
+		}
+		values, err := session.DecodeGob(data)
+		if err != nil {
+			t.Fatalf("cannot decode v2.3.0 session (%d bytes)", len(data))
+		}
+		member, ok := values[conf.LoginSessionName].(models.Member)
+		if !ok || member.MemberId != 1 || member.Account != "admin" || member.AuthMethod != conf.AuthMethodLocal || member.Password != oldPassword {
+			t.Fatalf("invalid v2.3.0 session: member=%t, id=%d, local=%t, credential matches=%t", ok, member.MemberId, member.AuthMethod == conf.AuthMethodLocal, member.Password == oldPassword)
+		}
+	}
 	run := func(first, old bool) {
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
 		check(t, err)
@@ -144,6 +167,11 @@ func testV230Startup(t *testing.T, binary, prefix string) {
 			for _, cookie := range jar.Cookies(u) {
 				if cookie.Name == "mindoc_id" {
 					sessionJar.SetCookies(u, []*http.Cookie{cookie})
+					sid := cookie.Value
+					if len(sid) < 2 || !filepath.IsLocal(sid) || filepath.Base(sid) != sid {
+						t.Fatal("invalid session ID")
+					}
+					sessionPath = local(filepath.Join("runtime", "session", sid[:1], sid[1:2], sid))
 				}
 			}
 			if len(sessionJar.Cookies(u)) != 1 {
@@ -163,6 +191,17 @@ func testV230Startup(t *testing.T, binary, prefix string) {
 				check(t, err)
 				login()
 				client.Jar = saved
+				var current string
+				check(t, db.QueryRow("SELECT password FROM md_members WHERE member_id=1").Scan(&current))
+				if current == oldPassword || utils.PasswordNeedsUpgrade(current) {
+					t.Fatal("second browser did not migrate the v2.3.0 credential")
+				}
+				var proofs int
+				check(t, db.QueryRow("SELECT COUNT(*) FROM md_member_token WHERE member_id=1 AND email='' AND token LIKE 'session:%' AND is_valid=1").Scan(&proofs))
+				if proofs != 1 {
+					t.Fatalf("expected one active session migration record, got %d", proofs)
+				}
+				readOldSession()
 			}
 			check(t, os.WriteFile(local("conf/app.conf"), append(config, "\n# reload\n"...), 0600))
 			wait(func() bool { return bytes.Contains(read(log.Name()), []byte("配置文件已加载")) })
@@ -208,7 +247,10 @@ func testV230Startup(t *testing.T, binary, prefix string) {
 	}
 	if legacy != "" {
 		t.Log("logging in on the v2.3.0 release before upgrade")
+		gob.Register(models.Member{})
+		check(t, db.QueryRow("SELECT password FROM md_members WHERE member_id=1").Scan(&oldPassword))
 		run(false, true)
+		readOldSession()
 	}
 	for _, name := range protect {
 		check(t, os.Chmod(local(name), 0555))
