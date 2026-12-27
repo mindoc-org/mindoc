@@ -13,6 +13,7 @@ RUN TAG="${TAG:-$(cat VERSION)}" && \
       -ldflags "-w -s -X github.com/mindoc-org/mindoc/conf.VERSION=$TAG" .
 
 FROM toolchain AS calibre
+RUN apt-get update && apt-get install -y --no-install-recommends xz-utils && rm -rf /var/lib/apt/lists/*
 ARG TARGETARCH
 RUN set -eu; \
     case "$TARGETARCH" in \

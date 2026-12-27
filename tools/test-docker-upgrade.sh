@@ -2,6 +2,13 @@
 # Verify startup with only the six documented writable volumes.
 set -euo pipefail
 image=${1:?pass the MinDoc image tag}
+# Exercise the bundled converter on the actual CPU, including its native libraries.
+docker run --rm --network none --user 10001:10001 --entrypoint /bin/bash "$image" -ec '
+    export HOME=/tmp
+    echo "<html><body>中文文档</body></html>" >/tmp/book.html
+    ebook-convert /tmp/book.html /tmp/book.epub
+    test -s /tmp/book.epub'
+
 mounts=()
 for dir in conf static views runtime database uploads; do
     mounts+=(--tmpfs "/mindoc/$dir:uid=10001,gid=10001,mode=0750")
