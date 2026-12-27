@@ -48,7 +48,7 @@ MinDoc 的前身是 [SmartWiki](https://github.com/lifei6671/SmartWiki) 文档�
 
 ## 发布包
 
-[最新正式版](https://github.com/mindoc-org/mindoc/releases/latest)提供 Linux amd64、Linux musl amd64 和 Windows 32/64 位程序及 `SHA256SUMS`。升级前请先查看对应版本的 Release 说明。Docker 用户可从对应标签的干净源码执行 `docker compose build mindoc`，已有站点请保留自己的 Compose 配置及挂载。
+[最新正式版](https://github.com/mindoc-org/mindoc/releases/latest)提供 Linux amd64、Linux musl amd64 和 Windows 32/64 位程序及 `SHA256SUMS`。升级前请先查看对应版本的 Release 说明。Docker 用户请查看下方的镜像部署说明，已有站点请保留自己的 Compose 配置及挂载。
 
 维护者更新根目录 `VERSION`（例如 `v2.3.0`）并编写 `docs/releases/<版本>.md`，通过 PR 核验打包、安装及升级清单。CI 通过并合入 `master` 后，在该提交创建并推送同名附注标签。GitHub Actions 的 Release 工作流会重新打包，验证安装后上传四个包和校验文件并发布正式版。
 
@@ -201,7 +201,20 @@ mail_expired=30
 
 
 # 使用Docker部署
-如果是Docker用户，可参考项目内置的Dockerfile文件自行编译镜像(编译命令见Dockerfile文件底部注释，仅供参考)。
+从启用 GHCR 的首个正式版本起，镜像 `ghcr.io/mindoc-org/mindoc` 同时包含 Linux amd64、arm64。Docker 按主机架构自动选择。生产环境建议使用 Release 对应的完整版本标签。历史版本不会自动补发镜像，也可从对应标签的干净源码执行 `docker compose build mindoc`。
+
+```bash
+# 在已发布镜像的正式版本源码目录中执行
+docker pull "ghcr.io/mindoc-org/mindoc:$(cat VERSION)"
+```
+
+使用预构建镜像时，把 `docker-compose.yml` 中的 `build: .` 替换为 `image: ghcr.io/mindoc-org/mindoc:版本标签`，保留原有六个数据目录、端口及环境变量。不要删除卷。旧版 `/mindoc-sync-host` 部署需先按上文备份并迁移。
+
+### 镜像发布与验收
+
+PR 只在原生 amd64、arm64 环境构建和验证，不推送镜像。CI 检查全新安装、只读根目录、非 root 用户、自定义文件、v2.3.0 数据库升级及连续三次重启，并使用 Trivy 扫描两份镜像。已提供修复版本的高危、严重漏洞会阻止镜像发布。
+
+正式版本标签通过现有 Release 校验后启动构建。GitHub Release 发布成功且两个架构均通过验证后，才将同一批镜像组合为多架构清单，推送版本标签，当前最新正式版同时更新 `latest`。首次发布后维护者需确认 GHCR 包的可见性为 Public，匿名用户才能直接拉取。
 
 在启动镜像时需要提供如下的常用环境变量(全部支持的环境变量请参考: [`conf/app.conf.example`](https://github.com/mindoc-org/mindoc/blob/master/conf/app.conf.example))：
 ```ini
@@ -214,12 +227,6 @@ MINDOC_DB_PASSWORD          数据库密码
 MINDOC_PORT                 程序监听端口
 MINDOC_ENABLE_EXPORT        开启导出，默认 false
 ```
-
-使用仓库中的 `docker-compose.yml` 时，将 `image` 改为目标版本。首次安装也请持久化全部六个目录。已有站点见上文的升级步骤。
-
-#### dockerfile内容参考
-- [无需代理直接加速各种 GitHub 资源拉取 | 国内镜像赋能 | 助力开发](https://blog.frytea.com/archives/504/)
-- [阿里云 - Ubuntu 镜像](https://developer.aliyun.com/mirror/ubuntu)
 
 ### docker-compose 一键安装
 

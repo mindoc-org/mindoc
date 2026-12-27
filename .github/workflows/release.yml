@@ -196,3 +196,39 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$VERSION" --verify-tag --latest --title "MinDoc $VERSION" \
             --notes-file "../docs/releases/$VERSION.md" "${files[@]}" SHA256SUMS
+
+  images:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: prepare
+    uses: ./.github/workflows/docker.yml
+
+  publish-image:
+    needs: [prepare, publish, images]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: docker-*
+          path: images
+          merge-multiple: true
+      - name: Assemble the tested images
+        run: bash tools/docker-manifest.sh
+      - name: Publish version and update latest only for the current release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          podman manifest push --all mindoc-release "docker://$image:$VERSION"
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ "$latest" == "$VERSION" ]]; then
+            podman manifest push --all mindoc-release "docker://$image:latest"
+          fi

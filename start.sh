@@ -15,8 +15,8 @@ if [[ ! -e conf/app.conf && ! -L conf/app.conf ]]; then
     (umask 077; cp --no-clobber "$template" conf/app.conf)
 fi
 if [[ "${1:-}" == "reindex" ]]; then
-    exec ./mindoc_linux_amd64 "$@"
+    exec ./mindoc "$@"
 fi
 
 # 同一进程先迁移资源和数据库，再启动服务。仅空库初始化管理员和示例项目。
-exec ./mindoc_linux_amd64 -bootstrap "$@"
+exec ./mindoc -bootstrap "$@"

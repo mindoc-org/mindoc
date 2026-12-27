@@ -54,3 +54,53 @@ grep -qx user-content uploads/example.txt
 test ! -e database/mindoc.db
 EOF
 done
+
+# Exercise the real entrypoint against the v2.3.0 snapshot on persistent mounts.
+fixtures=internal/integration/testdata
+site=$(mktemp -d)
+container=
+cleanup() {
+    if [[ -n "$container" ]]; then
+        docker logs --tail 30 "$container" >&2 || true
+        docker rm -f "$container" >/dev/null
+    fi
+    rm -rf -- "$site"
+}
+trap cleanup EXIT
+mounts=()
+for dir in conf static views runtime database uploads; do
+    mkdir "$site/$dir"
+    mounts+=(-v "$site/$dir:/mindoc/$dir")
+done
+cp "$fixtures/v2.3.0-app.conf.txt" "$site/conf/app.conf"
+mkdir "$site/static/js"
+cp "$fixtures/v2.3.0-main.js.txt" "$site/static/js/main.js"
+echo user-content > "$site/uploads/example.txt"
+python3 - "$site/database/mindoc.db" "$fixtures/v2.3.0.sql" <<'PY'
+import pathlib, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript(pathlib.Path(sys.argv[2]).read_text())
+    db.execute("UPDATE md_documents SET markdown='v230-draft' WHERE document_id=1")
+PY
+
+for boot in 1 2 3 4; do
+    echo "v2.3.0 upgrade, boot $boot"
+    container=$(docker run -d --network none --read-only --user "$(id -u):$(id -g)" "${mounts[@]}" "$image")
+    docker exec "$container" bash -ec '
+        for i in {1..150}; do
+            if (echo >/dev/tcp/127.0.0.1/8181) 2>/dev/null; then exit 0; fi
+            sleep 0.2
+        done
+        exit 1'
+    docker stop "$container" >/dev/null
+    docker rm "$container" >/dev/null
+    container=
+    cmp "$fixtures/v2.3.0-app.conf.txt" "$site/conf/app.conf"
+    cmp static/js/main.js "$site/static/js/main.js"
+    grep -qx user-content "$site/uploads/example.txt"
+    python3 - "$site/database/mindoc.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("SELECT markdown FROM md_documents WHERE document_id=1").fetchall() == [("v230-draft",)]
+PY
+done

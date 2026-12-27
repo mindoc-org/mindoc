@@ -3,4 +3,5 @@
 start.sh text eol=lf
 build_*.sh text eol=lf
 tools/test-docker-upgrade.sh text eol=lf
+tools/docker-manifest.sh text eol=lf
 VERSION text eol=lf
